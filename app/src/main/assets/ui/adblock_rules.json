@@ -1,0 +1,304 @@
+[
+  {
+    "id": 100,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||doubleclick.net^",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 101,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||googlesyndication.com^",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 102,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||googleadservices.com^",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 103,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||adservice.google.com^",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 104,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||googletagmanager.com^",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 105,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||googletagservices.com^",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 106,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||adnxs.com^",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 107,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||criteo.com^",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 108,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||outbrain.com^",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 109,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||taboola.com^",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 110,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||scorecardresearch.com^",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 111,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||amazon-adsystem.com^",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 112,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||moatads.com^",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 120,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "*://*.youtube.com/pagead/*",
+      "resourceTypes": ["sub_frame", "script", "xmlhttprequest", "ping", "image", "other"]
+    }
+  },
+  {
+    "id": 121,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "*://*.youtube.com/api/stats/ads*",
+      "resourceTypes": ["xmlhttprequest", "ping", "other"]
+    }
+  },
+    {
+      "id": 122,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": {
+        "urlFilter": "*://*.youtube.com/ptracking*",
+        "resourceTypes": ["xmlhttprequest", "ping", "other"]
+      }
+    },
+    {
+      "id": 130,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||adform.net^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 131,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||bidswitch.net^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 132,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||casalemedia.com^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 133,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||contextweb.com^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 134,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||indexexchange.com^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 135,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||openx.net^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 136,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||pubmatic.com^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 137,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||rubiconproject.com^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 138,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||smartadserver.com^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 139,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||media.net^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 140,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||advertising.com^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 141,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||adsrvr.org^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 142,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||yieldmo.com^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 143,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||sharethrough.com^", "excludedResourceTypes": ["main_frame"] }
+    },
+    {
+      "id": 144,
+      "priority": 1,
+      "action": { "type": "block" },
+      "condition": { "urlFilter": "||spotxchange.com^", "excludedResourceTypes": ["main_frame"] }
+    },
+        {
+        "id": 145,
+        "priority": 1,
+        "action": { "type": "block" },
+        "condition": { "urlFilter": "||3lift.com^", "excludedResourceTypes": ["main_frame"] }
+      },
+      {
+        "id": 146,
+        "priority": 1,
+        "action": { "type": "block" },
+        "condition": { "urlFilter": "||adroll.com^", "excludedResourceTypes": ["main_frame"] }
+      },
+      { "id": 200, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||appnexus.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 201, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||criteo.net^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 202, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||doubleverify.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 203, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||exelator.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 204, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||eyeota.net^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 205, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||gumgum.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 206, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||adsafeprotected.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 207, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||mediamath.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 208, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||mookie1.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 209, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||quantserve.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 210, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||quantcast.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 211, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||revcontent.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 212, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||rlcdn.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 213, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||sitescout.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 214, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||teads.tv^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 215, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||tribalfusion.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 216, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||trafficjunky.net^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 217, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||tremorhub.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 218, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||tapad.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 219, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||zedo.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 220, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||bluekai.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 221, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||crwdcntrl.net^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 222, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||demdex.net^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 223, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||everesttech.net^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 224, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||flashtalking.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 225, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||popads.net^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 226, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||propellerads.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 227, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||adskeeper.co.uk^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 228, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||mgid.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 229, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||exoclick.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 230, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||juicyads.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 231, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||hilltopads.net^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 232, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||popcash.net^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 233, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||adcash.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 234, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||clickadu.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 235, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||adsterra.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 236, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||revenuehits.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 237, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||bidvertiser.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 238, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||infolinks.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 239, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||vibrantmedia.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 240, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||contentad.net^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 241, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||adyoulike.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 242, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||plista.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 243, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||connatix.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 244, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||undertone.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 245, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||districtm.io^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 246, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||triplelift.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 247, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||loopme.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 248, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||improvedigital.com^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 249, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "||smartclip.net^", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 300, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "*/pagead/*", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 301, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "*/adserver/*", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 302, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "*/adservice/*", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 303, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "*/advertisement/*", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 304, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "*/adsystem/*", "excludedResourceTypes": ["main_frame"] } },
+      { "id": 305, "priority": 1, "action": { "type": "block" }, "condition": { "urlFilter": "*/doubleclick/*", "excludedResourceTypes": ["main_frame"] } }
+    ]

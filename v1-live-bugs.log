@@ -1,0 +1,95 @@
+--------- beginning of main
+12-08 00:26:54.818 E/chromium(21576): [ERROR:cc/tiles/tile_manager.cc:1047] WARNING: tile memory limits exceeded, some content may not draw
+12-08 00:26:54.818 E/chromium(21576): [ERROR:cc/tiles/tile_manager.cc:1047] WARNING: tile memory limits exceeded, some content may not draw
+12-08 00:26:55.263 E/chromium(21576): [ERROR:cc/tiles/tile_manager.cc:1047] WARNING: tile memory limits exceeded, some content may not draw
+12-08 00:26:55.263 E/chromium(21576): [ERROR:cc/tiles/tile_manager.cc:1047] WARNING: tile memory limits exceeded, some content may not draw
+12-08 00:26:58.758 E/chromium(21576): [ERROR:cc/tiles/tile_manager.cc:1047] WARNING: tile memory limits exceeded, some content may not draw
+12-08 00:26:58.758 E/chromium(21576): [ERROR:cc/tiles/tile_manager.cc:1047] WARNING: tile memory limits exceeded, some content may not draw
+12-08 00:27:03.369 I/Tier0Voice( 9741): CNN dur=360ms peak=0.179 cpu=70.0ms p3 | on=0.35 off=0.09 unk=0.28 sil=0.00 top=on(0.35) | hit=ON
+12-08 00:27:03.370 I/Tier0Voice( 9741): TIER0 HIT [ON] -> Flash on (837us) | lag=130ms | cpu=69.9ms | torch=2ms | p3
+12-08 00:27:03.955 I/HephaestusVoice( 9741): Whisper heard: "over."
+12-08 00:27:03.955 I/HephaestusVoice( 9741): Ignored (waiting for wake word 'core'): "over."
+12-08 00:27:09.073 I/Tier0Voice( 9741): CNN dur=360ms peak=0.153 cpu=73.9ms p3 | on=0.45 off=0.13 unk=0.17 sil=0.00 top=on(0.45) | hit=ON
+12-08 00:27:09.074 I/Tier0Voice( 9741): TIER0 HIT [ON] -> Flash on (803us) | lag=135ms | cpu=73.8ms | torch=1ms | p3
+12-08 00:27:13.384 I/Tier0Voice( 9741): CNN dur=360ms peak=0.180 cpu=24.7ms p1 | on=0.61 off=0.18 unk=0.12 sil=0.00 top=on(0.61) | hit=ON
+12-08 00:27:13.388 I/Tier0Voice( 9741): TIER0 HIT [ON] -> Flash on (2837us) | lag=84ms | cpu=24.7ms | torch=4ms | p1
+12-08 00:27:17.784 I/Tier0Voice( 9741): CNN dur=420ms peak=0.213 cpu=64.4ms p1 | on=0.76 off=0.08 unk=0.10 sil=0.00 top=on(0.76) | hit=ON
+12-08 00:27:17.785 I/Tier0Voice( 9741): TIER0 HIT [ON] -> Flash on (792us) | lag=124ms | cpu=64.4ms | torch=1ms | p1
+12-08 00:27:21.475 I/Tier0Voice( 9741): CNN dur=320ms peak=0.147 cpu=75.1ms p3 | on=0.00 off=0.00 unk=0.01 sil=0.00 top=go(0.72) | hit=none
+12-08 00:27:22.168 I/HephaestusVoice( 9741): Whisper heard: "Hello."
+12-08 00:27:22.168 I/HephaestusVoice( 9741): Ignored (waiting for wake word 'core'): "Hello."
+12-08 00:27:23.576 I/Tier0Voice( 9741): CNN dur=220ms peak=0.148 cpu=76.7ms p3 | on=0.00 off=0.01 unk=0.02 sil=0.00 top=go(0.60) | hit=none
+12-08 00:27:23.949 I/Tier0Voice( 9741): CNN dur=340ms peak=0.152 cpu=29.7ms p1 | on=0.66 off=0.18 unk=0.09 sil=0.00 top=on(0.66) | hit=ON
+12-08 00:27:23.951 I/Tier0Voice( 9741): TIER0 HIT [ON] -> Flash on (611us) | lag=90ms | cpu=29.7ms | torch=0ms | p1
+12-08 00:27:24.802 I/HephaestusVoice( 9741): Whisper heard: "Hello core."
+12-08 00:27:24.803 I/HephaestusVoice( 9741): Ignored (waiting for wake word 'core'): "Hello core."
+12-08 00:27:26.921 I/Tier0Voice( 9741): CNN long dur=1100ms peak=0.140 - ignored
+12-08 00:27:27.760 I/HephaestusVoice( 9741): Whisper heard: "wire not replying."
+12-08 00:27:27.760 I/HephaestusVoice( 9741): Ignored (waiting for wake word 'core'): "wire not replying."
+12-08 00:27:31.653 I/Tier0Voice( 9741): CNN dur=360ms peak=0.168 cpu=73.3ms p3 | on=0.00 off=0.00 unk=0.00 sil=0.00 top=go(0.73) | hit=none
+12-08 00:27:32.355 I/HephaestusVoice( 9741): Whisper heard: "Hello?"
+12-08 00:27:32.355 I/HephaestusVoice( 9741): Ignored (waiting for wake word 'core'): "Hello?"
+12-08 00:27:32.594 I/Tier0Voice( 9741): CNN dur=300ms peak=0.170 cpu=73.5ms p3 | on=0.30 off=0.21 unk=0.22 sil=0.00 top=on(0.30) | hit=none
+12-08 00:27:33.295 I/HephaestusVoice( 9741): Whisper heard: "over."
+12-08 00:27:33.295 I/HephaestusVoice( 9741): Ignored (waiting for wake word 'core'): "over."
+12-08 00:27:34.192 I/Tier0Voice( 9741): CNN dur=280ms peak=0.108 cpu=112.1ms p3 | on=0.19 off=0.02 unk=0.17 sil=0.00 top=right(0.49) | hit=none
+12-08 00:27:34.554 I/Tier0Voice( 9741): CNN dur=280ms peak=0.104 cpu=74.3ms p3 | on=0.48 off=0.30 unk=0.08 sil=0.00 top=on(0.48) | hit=ON
+12-08 00:27:34.556 I/Tier0Voice( 9741): TIER0 HIT [ON] -> Flash on (854us) | lag=135ms | cpu=74.3ms | torch=1ms | p3
+12-08 00:27:35.269 I/HephaestusVoice( 9741): Whisper heard: "high core."
+12-08 00:27:35.269 I/HephaestusVoice( 9741): Ignored (waiting for wake word 'core'): "high core."
+12-08 00:27:42.337 I/Tier0Voice( 9741): CNN dur=100ms peak=0.066 cpu=116.0ms p3 | on=0.06 off=0.08 unk=0.06 sil=0.07 top=up(0.36) | hit=none
+12-08 00:28:04.027 I/Tier0Voice( 9741): CNN dur=320ms peak=0.085 cpu=26.5ms p1 | on=0.73 off=0.17 unk=0.06 sil=0.00 top=on(0.73) | hit=ON
+12-08 00:28:04.028 I/Tier0Voice( 9741): TIER0 HIT [ON] -> Flash on (777us) | lag=86ms | cpu=26.5ms | torch=1ms | p1
+12-08 00:28:14.935 I/Tier0Voice( 9741): CNN dur=320ms peak=0.089 cpu=35.6ms p1 | on=0.62 off=0.25 unk=0.08 sil=0.00 top=on(0.62) | hit=ON
+12-08 00:28:14.938 I/Tier0Voice( 9741): TIER0 HIT [ON] -> Flash on (1846us) | lag=96ms | cpu=35.6ms | torch=2ms | p1
+12-08 00:28:15.724 I/HephaestusVoice( 9741): Whisper heard: "over."
+12-08 00:28:15.724 I/HephaestusVoice( 9741): Ignored (waiting for wake word 'core'): "over."
+12-08 00:28:21.228 I/Tier0Voice( 9741): CNN dur=340ms peak=0.091 cpu=29.2ms p1 | on=0.62 off=0.19 unk=0.11 sil=0.00 top=on(0.62) | hit=ON
+12-08 00:28:21.230 I/Tier0Voice( 9741): TIER0 HIT [ON] -> Flash on (1375us) | lag=88ms | cpu=29.1ms | torch=2ms | p1
+12-08 00:28:24.092 I/Tier0Voice( 9741): CNN dur=360ms peak=0.151 cpu=30.4ms p1 | on=0.59 off=0.31 unk=0.05 sil=0.00 top=on(0.59) | hit=ON
+12-08 00:28:24.093 I/Tier0Voice( 9741): TIER0 HIT [ON] -> Flash on (652us) | lag=93ms | cpu=30.3ms | torch=1ms | p1
+12-08 00:28:24.874 I/HephaestusVoice( 9741): Whisper heard: "core."
+12-08 00:28:24.874 I/HephaestusVoice( 9741): Wake word detected -> opening follow-up window
+12-08 00:28:24.877 I/HephaestusSpeaker( 9741): Speaking: Yes, listening.
+12-08 00:28:25.727 I/Tier0Voice( 9741): CNN dur=400ms peak=0.628 cpu=88.9ms p3 | on=0.00 off=0.00 unk=0.03 sil=0.00 top=yes(0.71) | hit=none
+12-08 00:28:26.354 I/Tier0Voice( 9741): CNN dur=460ms peak=0.705 cpu=94.9ms p3 | on=0.01 off=0.00 unk=0.07 sil=0.00 top=right(0.70) | hit=none
+12-08 00:28:31.395 I/Tier0Voice( 9741): CNN dur=120ms peak=0.083 cpu=75.8ms p3 | on=0.07 off=0.17 unk=0.08 sil=0.05 top=up(0.27) | hit=none
+12-08 00:28:31.772 I/Tier0Voice( 9741): CNN dur=300ms peak=0.238 cpu=72.6ms p3 | on=0.31 off=0.03 unk=0.24 sil=0.00 top=on(0.31) | hit=none
+12-08 00:28:32.388 E/chromium(11078): [1208/002832.387665:ERROR:android_webview/browser/variations/variations_seed_loader.cc:36] Seed missing signature.
+12-08 00:28:32.496 I/HephaestusVoice( 9741): Whisper heard: "pen."
+12-08 00:28:32.581 I/HephaestusVoice( 9741): Route=bounded-fallback | Opcodes=0 (0us) | Reply=I heard pen. No Cerberus routine or saved skill matched, and the local language model is offline.
+12-08 00:28:32.607 I/HephaestusSpeaker( 9741): Speaking: I heard pen. No Cerberus routine or saved skill matched, and the local language model is offline.
+12-08 00:28:33.577 W/chromium(11153): [WARNING:content/app/android/content_main_android.cc:82] android_setCpu already initialized
+12-08 00:28:33.791 I/Tier0Voice( 9741): CNN dur=720ms peak=0.480 cpu=92.3ms p3 | on=0.09 off=0.00 unk=0.36 sil=0.00 top=right(0.40) | hit=none
+12-08 00:28:35.659 I/Tier0Voice( 9741): CNN drop continuous 1820ms
+12-08 00:28:36.045 I/Tier0Voice( 9741): CNN dur=220ms peak=0.404 cpu=104.4ms p3 | on=0.06 off=0.43 unk=0.03 sil=0.00 top=off(0.43) | hit=OFF
+12-08 00:28:36.046 I/Tier0Voice( 9741): TIER0 HIT [OFF] -> Unknown: OFF | lag=166ms | cpu=104.4ms | torch=0ms | p3
+12-08 00:28:36.510 I/Tier0Voice( 9741): CNN dur=320ms peak=0.274 cpu=90.4ms p3 | on=0.01 off=0.04 unk=0.04 sil=0.00 top=go(0.37) | hit=none
+12-08 00:28:37.460 I/Tier0Voice( 9741): CNN long dur=980ms peak=0.560 - ignored
+12-08 00:28:37.831 I/Tier0Voice( 9741): CNN dur=240ms peak=0.403 cpu=31.8ms p1 | on=0.70 off=0.03 unk=0.12 sil=0.00 top=on(0.70) | hit=ON
+12-08 00:28:37.833 I/Tier0Voice( 9741): TIER0 HIT [ON] -> Flash on (791us) | lag=92ms | cpu=31.7ms | torch=1ms | p1
+12-08 00:28:40.975 I/Tier0Voice( 9741): CNN dur=840ms peak=0.215 cpu=75.4ms p3 | on=0.11 off=0.00 unk=0.31 sil=0.00 top=right(0.56) | hit=none
+12-08 00:28:41.635 I/HephaestusVoice( 9741): Whisper heard: "Wi-Fi on."
+12-08 00:28:41.685 I/HephaestusVoice( 9741): Route=tier0-spell | Opcodes=1 (1137us) | Reply=Wi-Fi on.
+12-08 00:28:41.688 I/HephaestusSpeaker( 9741): Speaking: Wi-Fi on.
+12-08 00:28:42.979 I/Tier0Voice( 9741): CNN dur=740ms peak=0.552 cpu=118.5ms p3 | on=0.04 off=0.00 unk=0.12 sil=0.00 top=right(0.81) | hit=none
+12-08 00:28:48.457 I/Tier0Voice( 9741): CNN dur=820ms peak=0.249 cpu=77.6ms p3 | on=0.00 off=0.02 unk=0.02 sil=0.00 top=left(0.90) | hit=none
+12-08 00:28:49.067 I/HephaestusVoice( 9741): Whisper heard: "flash of"
+12-08 00:28:49.121 I/HephaestusVoice( 9741): Route=bounded-fallback | Opcodes=0 (0us) | Reply=I heard flash of. No Cerberus routine or saved skill matched, and the local language model is offline.
+12-08 00:28:49.122 I/HephaestusSpeaker( 9741): Speaking: I heard flash of. No Cerberus routine or saved skill matched, and the local language model is offline.
+12-08 00:28:50.480 I/Tier0Voice( 9741): CNN long dur=960ms peak=0.588 - ignored
+12-08 00:28:52.440 I/Tier0Voice( 9741): CNN drop continuous 1820ms
+12-08 00:28:52.814 I/Tier0Voice( 9741): CNN dur=220ms peak=0.388 cpu=94.3ms p3 | on=0.06 off=0.42 unk=0.03 sil=0.00 top=off(0.42) | hit=OFF
+12-08 00:28:52.814 I/Tier0Voice( 9741): TIER0 HIT [OFF] -> Unknown: OFF | lag=155ms | cpu=94.3ms | torch=0ms | p3
+12-08 00:28:54.239 I/Tier0Voice( 9741): CNN long dur=1380ms peak=0.571 - ignored
+12-08 00:28:54.590 I/Tier0Voice( 9741): CNN dur=240ms peak=0.398 cpu=30.6ms p1 | on=0.61 off=0.03 unk=0.15 sil=0.00 top=on(0.61) | hit=ON
+12-08 00:28:54.592 I/Tier0Voice( 9741): TIER0 HIT [ON] -> Flash on (820us) | lag=92ms | cpu=30.5ms | torch=1ms | p1
+12-08 00:28:57.713 I/Tier0Voice( 9741): CNN dur=140ms peak=0.113 cpu=73.3ms p3 | on=0.09 off=0.08 unk=0.22 sil=0.03 top=_unknown_(0.22) | hit=none
+12-08 00:28:58.246 I/Tier0Voice( 9741): CNN dur=520ms peak=0.188 cpu=25.8ms p1 | on=0.90 off=0.01 unk=0.08 sil=0.00 top=on(0.90) | hit=ON
+12-08 00:28:58.247 I/Tier0Voice( 9741): TIER0 HIT [ON] -> Flash on (752us) | lag=87ms | cpu=25.7ms | torch=1ms | p1
+12-08 00:28:58.922 I/HephaestusVoice( 9741): Whisper heard: "on"
+12-08 00:29:03.965 I/Tier0Voice( 9741): CNN dur=220ms peak=0.093 cpu=86.2ms p3 | on=0.06 off=0.07 unk=0.20 sil=0.02 top=_unknown_(0.20) | hit=none
+12-08 00:29:04.644 I/Tier0Voice( 9741): CNN dur=660ms peak=0.220 cpu=44.9ms p1 | on=0.01 off=0.68 unk=0.07 sil=0.00 top=off(0.68) | hit=OFF
+12-08 00:29:04.645 I/Tier0Voice( 9741): TIER0 HIT [OFF] -> Unknown: OFF | lag=106ms | cpu=44.9ms | torch=0ms | p1
+12-08 00:29:05.664 I/HephaestusVoice( 9741): Whisper heard: "bit of"
+12-08 00:29:05.665 I/HephaestusVoice( 9741): Ignored (waiting for wake word 'core'): "bit of"

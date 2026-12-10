@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_desc">Lets EXT OS read the screen and perform taps, typing, scrolling and system actions that you ask for by voice or command.</string>
+</resources>

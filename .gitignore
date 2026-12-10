@@ -1,0 +1,27 @@
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+*.apk
+watch.bat
+app-release.apk
+build/
+.gradle/
+local.properties
+_patch_*.ps1
+_apply_*.ps1
+app/libs/*.aar
+app/src/main/assets/tier0_kws/
+backup_tier0/
+copy-ai.bat
+copy-ai.ps1
+ai-prompt-template.txt
+local-build.bat
+push-kw.bat
+t0cmd.bat
+
+# Bundled local LLM (too large for GitHub 100MB limit)
+app/src/main/assets/models/*.task

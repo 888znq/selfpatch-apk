@@ -1,0 +1,209 @@
+name: Build SelfPatch APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-selfpatch-apk
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure fixed signing keystore exists
+        run: |
+          if [ ! -f app/dev-signing.jks ]; then
+            keytool -genkeypair -v \
+              -keystore app/dev-signing.jks \
+              -alias selfpatch \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass selfpatch123 -keypass selfpatch123 \
+              -dname "CN=SelfPatch, OU=Dev, O=SelfPatch, L=Jamshedpur, S=JH, C=IN"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add app/dev-signing.jks
+            git commit -m "chore: create fixed release keystore [skip ci]"
+            git push
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+
+      - name: Prepare Tier 0 offline KWS engine (Sherpa-ONNX v2.0.3 ARM64 chunk-8)
+        run: |
+          set -euo pipefail
+          mkdir -p app/libs app/src/main/assets/tier0_kws /tmp/t0kws/primary /tmp/t0kws/fallback
+          curl -fsSL -o app/libs/sherpa-onnx-2.0.3.aar "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-2.0.3.aar"
+          python3 -m pip install --quiet --break-system-packages sentencepiece
+          
+          cat <<'PY' > /tmp/t0kws/prep_kws.py
+          import glob, os, shutil, sys
+          
+          root_parent = sys.argv[1]
+          out = 'app/src/main/assets/tier0_kws'
+          dirs = [d for d in sorted(glob.glob(os.path.join(root_parent, 'sherpa-onnx-kws-*'))) if os.path.isdir(d)]
+          if not dirs:
+              sys.exit(42)
+          root = dirs[0]
+          
+          def pick_onnx(prefix):
+              all_f = sorted(glob.glob(os.path.join(root, f'{prefix}-*.onnx')))
+              if not all_f:
+                  return None
+              c8 = [p for p in all_f if 'chunk-8' in os.path.basename(p)]
+              pool = c8 if c8 else all_f
+              fp32 = [p for p in pool if '.int8.' not in os.path.basename(p)]
+              return (fp32 or pool)[0]
+          
+          enc = pick_onnx('encoder')
+          dec = pick_onnx('decoder')
+          joi = pick_onnx('joiner')
+          tok = os.path.join(root, 'tokens.txt')
+          if not (enc and dec and joi and os.path.isfile(tok)):
+              sys.exit(42)
+          
+          valid = set()
+          with open(tok, 'r', encoding='utf-8') as f:
+              for line in f:
+                  parts = line.strip().split()
+                  if parts:
+                      valid.add(parts[0])
+          
+          def resolve_phone(seq):
+              out_toks = []
+              for t in seq:
+                  for cand in (t, t.lower(), t.rstrip('012'), t.rstrip('012').lower()):
+                      if cand in valid:
+                          out_toks.append(cand)
+                          break
+                  else:
+                      return None
+              return out_toks
+          
+          phone_cmds = [
+              (['AA1', 'N'], 'ON_AA1N',  2.4, 0.14),
+              (['AO1', 'N'], 'ON_AO1N',  2.4, 0.14),
+              (['OW1', 'N'], 'ON_OW1N',  2.1, 0.16),
+              (['AO1', 'F'], 'OFF_AO1F', 3.2, 0.05),
+              (['AA1', 'F'], 'OFF_AA1F', 3.2, 0.05),
+              (['OW1', 'F'], 'OFF_OW1F', 3.2, 0.05),
+              (['AW1', 'F'], 'OFF_AW1F', 3.0, 0.06),
+              (['AH1', 'F'], 'OFF_AH1F', 2.8, 0.07),
+              (['UH1', 'F'], 'OFF_UH1F', 2.8, 0.07),
+              (['AO0', 'F'], 'OFF_AO0F', 2.8, 0.07),
+              (['AA0', 'F'], 'OFF_AA0F', 2.8, 0.07),
+              (['OW0', 'F'], 'OFF_OW0F', 2.8, 0.07),
+              (['AO1', 'V'], 'OFF_AO1V', 2.6, 0.08),
+              (['AA1', 'V'], 'OFF_AA1V', 2.6, 0.08),
+              (['OW1', 'V'], 'OFF_OW1V', 2.6, 0.08),
+          ]
+          
+          lines = []
+          seen = set()
+          tags = set()
+          for seq, tag, boost, thresh in phone_cmds:
+              res = resolve_phone(seq)
+              if res:
+                  base = tag.split('_')[0]
+                  key = (tuple(res), base)
+                  if key not in seen:
+                      seen.add(key)
+                      tags.add(base)
+                      lines.append(f"{' '.join(res)} :{boost} #{thresh} @{tag}")
+
+          mode = 'phoneme'
+          if not ('ON' in tags and 'OFF' in tags):
+              bpe = os.path.join(root, 'bpe.model')
+              if not os.path.isfile(bpe):
+                  print('No matching phoneme tokens or bpe.model in', root)
+                  sys.exit(42)
+              import sentencepiece as spm
+              sp = spm.SentencePieceProcessor()
+              sp.load(bpe)
+              mode = 'bpe'
+              lines = []
+              bpe_cmds = [
+                  ('ON',  'ON',  2.6, 0.10),
+                  ('OWN', 'ON',  2.3, 0.14),
+                  ('OFF', 'OFF', 3.0, 0.10),
+                  ('OF',  'OFF', 2.2, 0.16),
+              ]
+              for phrase, tag, boost, thresh in bpe_cmds:
+                  pieces = sp.encode(phrase.upper(), out_type=str)
+                  if all(p in valid for p in pieces):
+                      lines.append(f"{' '.join(pieces)} :{boost} #{thresh} @{tag}")
+          
+          if not lines:
+              sys.exit(42)
+          
+          shutil.copyfile(enc, os.path.join(out, 'encoder.onnx'))
+          shutil.copyfile(dec, os.path.join(out, 'decoder.onnx'))
+          shutil.copyfile(joi, os.path.join(out, 'joiner.onnx'))
+          shutil.copyfile(tok, os.path.join(out, 'tokens.txt'))
+          with open(os.path.join(out, 'keywords.txt'), 'w', encoding='utf-8', newline='\n') as f:
+              f.write('\n'.join(lines) + '\n')
+          
+          info = f"{os.path.basename(root)} | {os.path.basename(enc)} | {mode}"
+          with open(os.path.join(out, 'model_info.txt'), 'w', encoding='utf-8', newline='\n') as f:
+              f.write(info + '\n')
+          print('MODEL:', info)
+          print('TIER 0 KEYWORDS:\n' + '\n'.join(lines))
+          PY
+          
+          USE_FALLBACK=0
+          if curl -fsSL -o /tmp/t0kws/primary.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2"; then
+            tar -xjf /tmp/t0kws/primary.tar.bz2 -C /tmp/t0kws/primary
+            if ! python3 /tmp/t0kws/prep_kws.py /tmp/t0kws/primary; then
+              USE_FALLBACK=1
+            fi
+          else
+            USE_FALLBACK=1
+          fi
+          
+          if [ "$USE_FALLBACK" -eq 1 ]; then
+            echo "Falling back to gigaspeech-3.3M..."
+            curl -fsSL -o /tmp/t0kws/fallback.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
+            tar -xjf /tmp/t0kws/fallback.tar.bz2 -C /tmp/t0kws/fallback
+            python3 /tmp/t0kws/prep_kws.py /tmp/t0kws/fallback
+          fi
+          ls -lh app/libs app/src/main/assets/tier0_kws
+      - name: Build signed release APK
+        run: |
+          VER_CODE=$((100 + GITHUB_RUN_NUMBER))
+          VER_NAME="1.0.${GITHUB_RUN_NUMBER}"
+          echo "VER_CODE=${VER_CODE}" >> "$GITHUB_ENV"
+          echo "VER_NAME=${VER_NAME}" >> "$GITHUB_ENV"
+          gradle assembleRelease -PverCode="${VER_CODE}" -PverName="${VER_NAME}" --no-daemon
+
+      - name: Publish APK to latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          NOTES="commit:${GITHUB_SHA} versionCode:${VER_CODE} versionName:${VER_NAME}"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --title "SelfPatch v${VER_NAME}" --notes "${NOTES}"
+            gh release upload latest "${APK_PATH}#app-release.apk" --clobber
+          else
+            gh release create latest "${APK_PATH}#app-release.apk" --title "SelfPatch v${VER_NAME}" --notes "${NOTES}"
+          fi

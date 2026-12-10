@@ -1,0 +1,111 @@
+name: Sync Repo to Google Drive (EXTOS_LIVE / APK)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Push APK files to Drive
+        env:
+          DRIVE_SYNC_URL: ${{ secrets.DRIVE_SYNC_URL }}
+          COMMIT_SHA: ${{ github.sha }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          if [ -z "$DRIVE_SYNC_URL" ]; then
+            echo "DRIVE_SYNC_URL secret is not set yet; skipping Drive sync."
+            exit 0
+          fi
+          node -e '
+            const fs = require("fs");
+
+            const TRACKED = [
+              { path: "app/build.gradle.kts",                                  drive: "APK_build.gradle.kts.txt" },
+              { path: "app/src/main/AndroidManifest.xml",                      drive: "APK_AndroidManifest.xml.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/MainActivity.kt",   drive: "APK_MainActivity.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/ExtosPaneManager.kt", drive: "APK_ExtosPaneManager.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/GitHubUpdater.kt",  drive: "APK_GitHubUpdater.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/PatchEngine.kt",    drive: "APK_PatchEngine.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/AppFeature.kt",     drive: "APK_AppFeature.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/MyAccessibilityService.kt", drive: "APK_MyAccessibilityService.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/odonata/OdonataHasher.kt",           drive: "APK_OdonataHasher.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/odonata/OdonataInodeIndex.kt",       drive: "APK_OdonataInodeIndex.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/odonata/OdonataThreatAuditor.kt",    drive: "APK_OdonataThreatAuditor.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/odonata/OdonataStorageScanner.kt",   drive: "APK_OdonataStorageScanner.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/odonata/OdonataSecurityManifest.kt", drive: "APK_OdonataSecurityManifest.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/odonata/OdonataScanScheduler.kt",    drive: "APK_OdonataScanScheduler.kt.txt" },
+              { path: "VISION.md",                                                              drive: "APK_VISION.md.txt" },
+              { path: "PROGRESS.md",                                                            drive: "APK_PROGRESS.md.txt" },
+              { path: "app/src/main/assets/ui/extos-apk-bridge.js",            drive: "APK_extos-apk-bridge.js.txt" },
+              { path: ".github/workflows/build-apk.yml",                       drive: "APK_build-apk.yml.txt" },
+              { path: "app/src/main/assets/ui/index.html",                     drive: "APK_index.html.txt" },
+              { path: "app/src/main/assets/ui/index.js",                       drive: "APK_index.js.txt" },
+              { path: "app/src/main/assets/vani/GeminiLiveToolsSchema.json",   drive: "APK_GeminiLiveToolsSchema.json.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/A11yDriver.kt",         drive: "APK_A11yDriver.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/AppResolver.kt",        drive: "APK_AppResolver.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/Automation.kt",         drive: "APK_Automation.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/LiveService.kt",        drive: "APK_LiveService.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/LocalControls.kt",      drive: "APK_LocalControls.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/NotificationCleaner.kt", drive: "APK_NotificationCleaner.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/OrbView.kt",            drive: "APK_OrbView.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/OverlayManager.kt",     drive: "APK_OverlayManager.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/QuickCommandRunner.kt", drive: "APK_QuickCommandRunner.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/RealNode.kt",           drive: "APK_RealNode.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/ScreenReader.kt",       drive: "APK_ScreenReader.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/SkillStore.kt",         drive: "APK_SkillStore.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/StepExecutor.kt",       drive: "APK_StepExecutor.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/StepModels.kt",         drive: "APK_StepModels.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/SystemControl.kt",      drive: "APK_SystemControl.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/Tier0Shell.kt",         drive: "APK_Tier0Shell.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/Tier0VoiceService.kt",  drive: "APK_Tier0VoiceService.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/Ui.kt",                 drive: "APK_Ui.kt.txt" },
+              { path: "app/src/main/java/com/selfpatch/app/vani/VaniLiveSession.kt",    drive: "APK_VaniLiveSession.kt.txt" }
+            ];
+
+            const files = [];
+            const manifestLines = [
+              "SELFPATCH APK LIVE MANIFEST",
+              "===========================",
+              "Commit: " + (process.env.COMMIT_SHA || "").slice(0, 12),
+              "Message: " + String(process.env.COMMIT_MSG || "manual sync").split("\n")[0],
+              "Synced (IST): " + new Date(Date.now() + 19800000).toISOString().replace("T", " ").slice(0, 19) + " IST",
+              "",
+              "FILES:"
+            ];
+
+            for (const f of TRACKED) {
+              if (!fs.existsSync(f.path)) continue;
+              const content = fs.readFileSync(f.path, "utf8").replace(/\r\n/g, "\n");
+              const lines = content.split("\n").length;
+              files.push({ name: f.drive, content });
+              manifestLines.push("- " + f.path + " -> " + f.drive + " (" + lines + " lines, " + content.length + " chars)");
+            }
+
+            files.unshift({ name: "APK_INDEX.txt", content: manifestLines.join("\n") + "\n" });
+
+            (async () => {
+              const res = await fetch(process.env.DRIVE_SYNC_URL, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ folder: "EXTOS_LIVE", files }),
+                redirect: "follow"
+              });
+              const txt = await res.text();
+              console.log("Drive Sync Response:", res.status, txt);
+              const j = JSON.parse(txt);
+              if (!j.ok) process.exit(1);
+            })().catch(err => {
+              console.error(err);
+              process.exit(1);
+            });
+          '
