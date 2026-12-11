@@ -48,6 +48,8 @@ class FastVoiceService : Service() {
         private const val CHANNEL_ID = "fastvoice_silent_v1"
         private const val NOTIF_ID = 7101
         private const val DUPLICATE_COOLDOWN_MS = 1100L
+        private const val KEEP_STREAM_LIVE = true
+        private const val STREAM_RESET_WORDS = 24
 
         const val ACTION_FORCE_TEST = "com.selfpatch.app.FORCE_VOICE_TEST"
         const val EXTRA_PHRASE = "phrase"
@@ -99,12 +101,7 @@ class FastVoiceService : Service() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val execPool = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "TwoStepVoiceExec").apply {
-            priority = Thread.MAX_PRIORITY
-            isDaemon = true
-        }
-    }
+    private val execPool = HotPath.newExecPool()
     // Dedicated warm-up thread so registry load / index build / Shizuku warm never queue ahead of command execution.
     private val warmPool = Executors.newSingleThreadExecutor { r ->
         Thread(r, "TwoStepVoiceWarm").apply {
@@ -483,7 +480,6 @@ class FastVoiceService : Service() {
             } else {
                 if (hit.turnOnOrOpen) "OPEN" else "CLOSE"
             }
-            Log.i(TAG, "O(1) MATCH [${matchUs}us] -> ${hit.item.name} $verb (heard='${hit.matchedPhrase}', stream kept live)")
 
             execPool.execute {
                 val tExecStartNs = SystemClock.elapsedRealtimeNanos()
@@ -492,6 +488,7 @@ class FastVoiceService : Service() {
                 val totalUs = ((SystemClock.elapsedRealtimeNanos() - tEntryNs) / 1000L).coerceAtLeast(1L)
                 val status = if (res.ok) "OK" else "FAIL"
                 lastExecution = "$status [${res.method}, ${res.latencyMs}ms | match ${matchUs}us] ${hit.item.name} $verb -> ${res.detail}"
+                Log.i(TAG, "HOT [q=${queueDelayUs}us match=${matchUs}us exec=${res.latencyMs}ms total=${totalUs}us] ${hit.item.name} $verb")
                 execSeq.incrementAndGet()
                 notifyUi()
                 forcedCallback?.invoke(
@@ -512,8 +509,10 @@ class FastVoiceService : Service() {
                     )
                 )
             }
+            HotPath.noteHit()
+            Log.i(TAG, "O(1) MATCH [${matchUs}us] -> ${hit.item.name} $verb (heard='${hit.matchedPhrase}', stream kept live)")
             notifyUi(force = true)
-            if (isPartial && forcedCallback == null && recognizer != null && !destroyed) {
+            if ((!KEEP_STREAM_LIVE || consumedWordCount >= STREAM_RESET_WORDS) && isPartial && forcedCallback == null && recognizer != null && !destroyed) {
                 // Old v175 fast-path: cancel on first partial hit and re-arm a fresh one-shot session immediately.
                 partialHandled = true
                 listeningNow = false
@@ -528,6 +527,8 @@ class FastVoiceService : Service() {
         forcedCallback?.invoke(
             ForcedExecMetric(primary, false, "", "-", "-", missUs, 0, 0, missUs, "NO_MATCH", false, "no phrase match", consumedWordCount)
         )
+        if (forcedCallback == null) Log.i(TAG, "MISS heard='$primary' partial=$isPartial")
+        if (isPartial && forcedCallback == null) HotPath.arm(applicationContext, execPool)
         notifyUi(force = false)
     }
 
@@ -542,8 +543,12 @@ class FastVoiceService : Service() {
             notifyUi()
         }
 
-        override fun onBeginningOfSpeech() {}
-        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBeginningOfSpeech() {
+            HotPath.arm(applicationContext, execPool)
+        }
+        override fun onRmsChanged(rmsdB: Float) {
+            VoiceLevelBus.pushRmsDb(rmsdB)
+        }
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() {
             listeningNow = false

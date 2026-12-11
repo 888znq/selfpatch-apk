@@ -5,12 +5,17 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
+import com.selfpatch.app.fastvoice.VoiceLevelBus
 import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 
@@ -37,6 +42,14 @@ class VoiceOrbView(context: Context) : View(context) {
 
         private val HALO_STOPS = floatArrayOf(0.25f, 1f)
         private val CORE_STOPS = floatArrayOf(0f, 0.52f, 1f)
+        private val AURA_STOPS = floatArrayOf(0f, 0.55f, 1f)
+
+        private val LIVE_ACCENT = Color.parseColor("#B16CFF")
+        private val ERR_ACCENT = Color.parseColor("#FFC24D")
+
+        private const val TINT_STEPS = 16
+        private const val WAVE_POINTS = 96
+        private const val SPARK_COUNT = 7
     }
 
     private var listening = false
@@ -54,8 +67,25 @@ class VoiceOrbView(context: Context) : View(context) {
     private var baseCoreR = 0f
     private var baseHaloR = 0f
     private var activePrimary = IDLE_PRI
+    private var activeAccent = LIVE_ACCENT
+    private var tintFilters: Array<PorterDuffColorFilter> = emptyArray()
+    private var shownLevel = 0f
+    private var shownBeat = 0f
+    private var shownPitch = 0.5f
+    private var orbitAngle = 0f
+    private var wavePhase = 0f
+    private var lastDrawNs = 0L
+    private val wavePath = Path()
 
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val wavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private val beatPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private val sparkPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -190,19 +220,71 @@ class VoiceOrbView(context: Context) : View(context) {
         )
         ringPaint.color = Color.argb(if (listening) 140 else 65, r, g, b)
         ringPaint.strokeWidth = baseMaxR * 0.016f
+
+        activeAccent = if (hasError) ERR_ACCENT else LIVE_ACCENT
+        auraPaint.shader = RadialGradient(
+            baseCx, baseCy, baseMaxR,
+            intArrayOf(Color.argb(200, 255, 255, 255), Color.argb(70, 255, 255, 255), Color.argb(0, 255, 255, 255)),
+            AURA_STOPS,
+            Shader.TileMode.CLAMP
+        )
+        tintFilters = Array(TINT_STEPS) { i ->
+            PorterDuffColorFilter(lerpColor(pri, activeAccent, i / (TINT_STEPS - 1f)), PorterDuff.Mode.SRC_IN)
+        }
+        wavePaint.strokeWidth = baseMaxR * 0.02f
     }
+
+    private fun lerpColor(a: Int, b: Int, t: Float): Int {
+        val k = t.coerceIn(0f, 1f)
+        val ia = (Color.alpha(a) + (Color.alpha(b) - Color.alpha(a)) * k).toInt()
+        val ir = (Color.red(a) + (Color.red(b) - Color.red(a)) * k).toInt()
+        val ig = (Color.green(a) + (Color.green(b) - Color.green(a)) * k).toInt()
+        val ib = (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * k).toInt()
+        return Color.argb(ia, ir, ig, ib)
+    }
+
+    private fun withAlpha(c: Int, a: Int): Int =
+        Color.argb(a.coerceIn(0, 255), Color.red(c), Color.green(c), Color.blue(c))
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         ensureCachedShaders()
         if (baseMaxR <= 0f) return
 
-        val wave = ((sin(breathPhase.toDouble()) + 1.0) * 0.5).toFloat()
-        val scale = if (listening) 0.94f + 0.08f * wave else 0.90f + 0.02f * wave
+        val nowNs = System.nanoTime()
+        val dt = if (lastDrawNs == 0L) 0.033f else ((nowNs - lastDrawNs) / 1_000_000_000f).coerceIn(0.001f, 0.1f)
+        lastDrawNs = nowNs
 
-        // 1. Ambient outer halo (scaled via matrix, zero shader allocation)
+        val live = !hasError && android.os.SystemClock.uptimeMillis() - VoiceLevelBus.updatedAtMs < 220L
+        val targetLevel = if (live) VoiceLevelBus.level else 0f
+        val targetBeat = if (live) VoiceLevelBus.beat else 0f
+        shownLevel += (targetLevel - shownLevel) * (if (targetLevel > shownLevel) 0.65f else 0.16f)
+        shownBeat += (targetBeat - shownBeat) * (if (targetBeat > shownBeat) 0.85f else 0.30f)
+        shownPitch += (VoiceLevelBus.pitch - shownPitch) * 0.15f
+        val twoPi = (2.0 * PI).toFloat()
+        orbitAngle = (orbitAngle + dt * (0.5f + 5f * shownLevel)) % twoPi
+        wavePhase = (wavePhase + dt * (1.2f + 9f * shownLevel)) % twoPi
+
+        val lvl = shownLevel
+        val reactive = live || lvl > 0.02f
+        val wave = ((sin(breathPhase.toDouble()) + 1.0) * 0.5).toFloat()
+        val scale = (if (listening) 0.94f + 0.08f * wave else 0.90f + 0.02f * wave) + 0.10f * lvl
+        val tint = tintFilters.getOrNull((shownPitch.coerceIn(0f, 1f) * (TINT_STEPS - 1)).toInt())
+
+        if (reactive && lvl > 0.02f && tint != null) {
+            auraPaint.colorFilter = tint
+            auraPaint.alpha = (lvl * 235f).toInt().coerceIn(0, 255)
+            val auraScale = 0.76f + 0.28f * lvl + 0.03f * wave
+            canvas.save()
+            canvas.scale(auraScale, auraScale, baseCx, baseCy)
+            canvas.drawCircle(baseCx, baseCy, baseMaxR, auraPaint)
+            canvas.restore()
+        }
+
+        val haloScale = if (reactive) 0.93f + 0.05f * wave + 0.10f * lvl else 0.96f + 0.06f * wave
+        glowPaint.alpha = if (reactive) ((0.45f + 0.55f * lvl) * 255f).toInt().coerceIn(0, 255) else 255
         canvas.save()
-        canvas.scale(0.96f + 0.06f * wave, 0.96f + 0.06f * wave, baseCx, baseCy)
+        canvas.scale(haloScale, haloScale, baseCx, baseCy)
         canvas.drawCircle(baseCx, baseCy, baseHaloR, glowPaint)
         canvas.restore()
 
@@ -219,11 +301,60 @@ class VoiceOrbView(context: Context) : View(context) {
         // 3. Thin breathing orbital ring
         canvas.drawCircle(baseCx, baseCy, baseCoreR * scale * (1.18f + 0.06f * wave), ringPaint)
 
+        if (reactive) {
+            drawBeat(canvas, scale)
+            drawVoiceWave(canvas, scale, lvl)
+            drawSparks(canvas, lvl)
+        }
+
+        corePaint.alpha = if (reactive) ((0.62f + 0.38f * lvl) * 255f).toInt().coerceIn(0, 255) else 255
+        specPaint.alpha = if (reactive) (60 + 150f * lvl).toInt().coerceIn(0, 255) else 95
+
         // 4. Core gradient sphere + specular highlight (scaled via matrix, zero allocation)
         canvas.save()
         canvas.scale(scale, scale, baseCx, baseCy)
         canvas.drawCircle(baseCx, baseCy, baseCoreR, corePaint)
         canvas.drawCircle(baseCx - baseCoreR * 0.26f, baseCy - baseCoreR * 0.28f, baseCoreR * 0.16f, specPaint)
         canvas.restore()
+    }
+
+    private fun drawBeat(canvas: Canvas, scale: Float) {
+        val b = shownBeat
+        if (b <= 0.03f) return
+        val rad = baseCoreR * scale * (1.10f + 0.60f * (1f - b))
+        beatPaint.color = withAlpha(lerpColor(activePrimary, activeAccent, shownPitch), (b * 210f).toInt())
+        beatPaint.strokeWidth = baseMaxR * (0.010f + 0.030f * b)
+        canvas.drawCircle(baseCx, baseCy, rad, beatPaint)
+    }
+
+    private fun drawVoiceWave(canvas: Canvas, scale: Float, lvl: Float) {
+        val lobes = 3 + (shownPitch.coerceIn(0f, 1f) * 6f).toInt()
+        val baseR = baseCoreR * scale * 1.30f
+        val amp = baseMaxR * (0.015f + 0.085f * lvl)
+        wavePaint.color = withAlpha(lerpColor(activePrimary, activeAccent, shownPitch), (90f + 160f * lvl).toInt())
+        val step = (2.0 * PI).toFloat() / WAVE_POINTS
+        wavePath.reset()
+        for (i in 0..WAVE_POINTS) {
+            val t = (i % WAVE_POINTS) * step
+            val r = baseR + amp * sin(lobes * t + wavePhase) + amp * 0.45f * sin((lobes + 2) * t - wavePhase * 1.7f)
+            val x = baseCx + r * cos(t)
+            val y = baseCy + r * sin(t)
+            if (i == 0) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
+        }
+        wavePath.close()
+        canvas.drawPath(wavePath, wavePaint)
+    }
+
+    private fun drawSparks(canvas: Canvas, lvl: Float) {
+        val base = lerpColor(Color.WHITE, activePrimary, 0.35f)
+        sparkPaint.color = withAlpha(lerpColor(base, activeAccent, shownPitch), (60f + 195f * lvl).toInt())
+        val orbitR = baseMaxR * (0.80f + 0.12f * lvl)
+        val sz = baseMaxR * (0.012f + 0.022f * lvl)
+        val spread = (2.0 * PI).toFloat() / SPARK_COUNT
+        for (i in 0 until SPARK_COUNT) {
+            val ang = orbitAngle * (if (i % 2 == 0) 1f else -0.7f) + i * spread
+            val rr = orbitR * (0.94f + 0.06f * sin(wavePhase + i))
+            canvas.drawCircle(baseCx + rr * cos(ang), baseCy + rr * sin(ang), sz, sparkPaint)
+        }
     }
 }

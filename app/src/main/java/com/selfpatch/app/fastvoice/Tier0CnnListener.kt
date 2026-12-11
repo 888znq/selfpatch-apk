@@ -97,6 +97,7 @@ class Tier0CnnListener(context: Context) {
                         if (r <= 0) throw IllegalStateException("read=$r")
                         n += r
                     }
+                    VoiceLevelBus.pushFrame(frame, FRAME_SAMPLES)
                     val utt = vad.processFrame(frame) ?: continue
                     onUtterance(emb, utt)
                 }
