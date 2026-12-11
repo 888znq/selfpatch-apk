@@ -6,10 +6,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -27,18 +25,14 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.selfpatch.app.MainActivity
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Bare-metal 2-step voice trigger service + Forced-Execution Speed Benchmark Harness:
+ * Bare-metal 2-step voice trigger service:
  * - Zero-dead-zone continuous streaming (keeps SpeechRecognizer alive across back-to-back commands)
  * - Consumed-word cursor + O(1) HashMap lookup (<0.1ms match)
- * - Auto-runs 3 forced execution tests once on startup + supports ADB broadcast injection
+ * - Automatic fallback ladder if on-device language pack is unavailable (error=13)
  */
 class FastVoiceService : Service() {
 
@@ -49,25 +43,8 @@ class FastVoiceService : Service() {
         val langTag: String?
     )
 
-    private data class ForcedExecMetric(
-        val inputPhrase: String,
-        val matched: Boolean,
-        val matchedPhrase: String,
-        val commandName: String,
-        val verb: String,
-        val matchUs: Long,
-        val queueDelayUs: Long,
-        val execMs: Long,
-        val totalUs: Long,
-        val method: String,
-        val ok: Boolean,
-        val detail: String,
-        val cursorAfter: Int
-    )
-
     companion object {
         private const val TAG = "FastVoice"
-        private const val TEST_TAG = "FastVoice"
         private const val CHANNEL_ID = "fastvoice_silent_v1"
         private const val NOTIF_ID = 7101
         private const val DUPLICATE_COOLDOWN_MS = 1100L
@@ -89,8 +66,6 @@ class FastVoiceService : Service() {
 
         @Volatile var onUiUpdate: (() -> Unit)? = null
         @Volatile private var activeInstance: FastVoiceService? = null
-
-        private val autoSuiteTriggered = AtomicBoolean(false)
 
         fun startSafely(ctx: Context): Boolean {
             val appCtx = ctx.applicationContext
@@ -119,7 +94,7 @@ class FastVoiceService : Service() {
         }
 
         fun runForcedBenchmarkNow(customPhrase: String? = null) {
-            activeInstance?.triggerForcedTest(customPhrase)
+            activeInstance?.benchmark?.trigger(customPhrase)
         }
     }
 
@@ -130,20 +105,25 @@ class FastVoiceService : Service() {
             isDaemon = true
         }
     }
-    private val testPool = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "ForceExecRunner").apply { isDaemon = true }
+    // Dedicated warm-up thread so registry load / index build / Shizuku warm never queue ahead of command execution.
+    private val warmPool = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "TwoStepVoiceWarm").apply {
+            priority = Thread.NORM_PRIORITY
+            isDaemon = true
+        }
     }
 
     private val profiles: List<SrProfile> by lazy {
         val defTag = Locale.getDefault().toLanguageTag().ifBlank { "en-IN" }
         buildList {
+            // Old fast build (v175) used the system recognizer with PREFER_OFFLINE (Soda): lowest partial latency. Keep it first.
+            add(SrProfile("sys-offline($defTag)", onDevice = false, preferOffline = true, langTag = defTag))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 add(SrProfile("on-device($defTag)", onDevice = true, preferOffline = true, langTag = defTag))
                 if (!defTag.equals("en-US", ignoreCase = true)) {
                     add(SrProfile("on-device(en-US)", onDevice = true, preferOffline = true, langTag = "en-US"))
                 }
             }
-            add(SrProfile("sys-offline($defTag)", onDevice = false, preferOffline = true, langTag = defTag))
             add(SrProfile("sys-live($defTag)", onDevice = false, preferOffline = false, langTag = defTag))
             add(SrProfile("sys-auto", onDevice = false, preferOffline = false, langTag = null))
         }
@@ -157,41 +137,31 @@ class FastVoiceService : Service() {
     private var recognizer: SpeechRecognizer? = null
     private var listeningNow = false
     private var destroyed = false
-    private var receiverRegistered = false
-    private val testRunning = AtomicBoolean(false)
+    private var benchmark: VoiceBenchmark? = null
+    private var cnn: Tier0CnnListener? = null
+    private val registryListener: () -> Unit = { applyEngineMode() }
 
     @Volatile private var voiceIndex: TwoStepVoiceIndex = TwoStepVoiceIndex(emptyList(), HashMap())
     private var consumedWordCount = 0
+    @Volatile private var partialHandled = false
     private var lastFireKey = ""
     private var lastFireAtMs = 0L
+    private var lastUiNotifyAtMs = 0L
 
     private val restartRunnable = Runnable {
-        if (!destroyed && isRunning) startListeningInternal()
-    }
-
-    private val autoTestRunnable = Runnable {
-        if (!destroyed && isRunning && autoSuiteTriggered.compareAndSet(false, true)) {
-            triggerForcedTest(null)
-        }
-    }
-
-    private val forceTestReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != ACTION_FORCE_TEST) return
-            val customPhrase = intent.getStringExtra(EXTRA_PHRASE)?.trim()?.takeIf { it.isNotEmpty() }
-            Log.i(TEST_TAG, "ADB trigger received -> ${customPhrase ?: "FULL 3-TEST SUITE"}")
-            triggerForcedTest(customPhrase)
-        }
+        if (!destroyed && isRunning && cnn?.isRunning != true) startListeningInternal()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         destroyed = false
-        CommandRegistry.init(this)
-        if (voiceIndex.items.isEmpty()) reloadIndex()
-        if (!isRunning) {
-            execPool.execute {
+        val firstStart = !isRunning
+        warmPool.execute {
+            CommandRegistry.init(this)
+            if (voiceIndex.items.isEmpty()) reloadIndex()
+            mainHandler.post { applyEngineMode() }
+            if (firstStart) {
                 val warmed = runCatching { TwoStepCommands.warmShizuku() }.getOrDefault(false)
                 Log.i(TAG, "Persistent Shizuku pre-warm -> $warmed")
             }
@@ -217,18 +187,13 @@ class FastVoiceService : Service() {
         }
 
         acquireSafeWakeLock()
-        registerForceReceiverIfNeeded()
+        ensureBenchmark().register(this)
         activeInstance = this
         isRunning = true
 
         mainHandler.post {
-            if (!listeningNow) {
-                ensureRecognizer()
-                startListeningInternal()
-            }
+            CommandRegistry.addListener(registryListener)
         }
-        // Forced benchmark is now on-demand only via ADB broadcast ACTION_FORCE_TEST
-
         return START_STICKY
     }
 
@@ -238,43 +203,89 @@ class FastVoiceService : Service() {
         listeningNow = false
         engineLabel = "stopped"
         if (activeInstance === this) activeInstance = null
+        CommandRegistry.removeListener(registryListener)
+        cnn?.stop()
+        cnn = null
         mainHandler.removeCallbacks(restartRunnable)
-        mainHandler.removeCallbacks(autoTestRunnable)
-        unregisterForceReceiverIfNeeded()
+        benchmark?.unregister(this)
         destroyRecognizer()
         releaseSafeWakeLock()
         notifyUi()
         super.onDestroy()
     }
 
-    private fun registerForceReceiverIfNeeded() {
-        if (receiverRegistered) return
-        runCatching {
-            val filter = IntentFilter(ACTION_FORCE_TEST)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(forceTestReceiver, filter, Context.RECEIVER_EXPORTED)
-            } else {
-                @Suppress("DEPRECATION")
-                registerReceiver(forceTestReceiver, filter)
+    private fun ensureBenchmark(): VoiceBenchmark {
+        benchmark?.let { return it }
+        return VoiceBenchmark(
+            appCtx = applicationContext,
+            mainHandler = mainHandler,
+            execPool = execPool,
+            getIndex = { voiceIndex },
+            getEngineLabel = { engineLabel },
+            getRecognizer = { recognizer },
+            getCursor = { consumedWordCount },
+            resetStreamState = {
+                consumedWordCount = 0
+                lastFireKey = ""
+                lastFireAtMs = 0L
+            },
+            dispatchPartial = { phrase, cb -> handleHypotheses(listOf(phrase), isPartial = true, forcedCallback = cb) },
+            onSummary = { summary ->
+                lastExecution = summary
+                execSeq.incrementAndGet()
+                notifyUi()
             }
-            receiverRegistered = true
-        }.onFailure { err ->
-            Log.w(TEST_TAG, "Failed to register force-test receiver: ${err.message}")
-        }
-    }
-
-    private fun unregisterForceReceiverIfNeeded() {
-        if (!receiverRegistered) return
-        receiverRegistered = false
-        runCatching { unregisterReceiver(forceTestReceiver) }
+        ).also { benchmark = it }
     }
 
     fun reloadIndex() {
         voiceIndex = TwoStepCommands.buildVoiceIndex(this)
     }
 
-    private fun notifyUi() {
+    private fun notifyUi(force: Boolean = true) {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastUiNotifyAtMs < 140L) return
+        lastUiNotifyAtMs = now
         mainHandler.post { runCatching { onUiUpdate?.invoke() } }
+    }
+
+    /**
+     * Tier-0 CNN (AudioRecord -> VAD -> embedding -> HotCache -> CommandRouter) owns the mic whenever any
+     * recorded spell vectors exist (~90-130ms). Otherwise the SpeechRecognizer 2-step engine runs as fallback.
+     * Only one engine holds the mic at a time to avoid concurrent-capture silencing.
+     */
+    private fun applyEngineMode() {
+        if (destroyed || !isRunning) return
+        val snapCmds = CommandRegistry.snapshot()
+        val withVecs = snapCmds.commands.filter { it.voiceVectors.isNotEmpty() }
+        Log.i(
+            TAG,
+            "ENGINE MODE check: commands=${snapCmds.commands.size} withVectors=${withVecs.size} " +
+                "totalVecs=${withVecs.sumOf { it.voiceVectors.size }} noiseVecs=${snapCmds.noiseVectors.size} " +
+                "enabledWithVecs=${withVecs.count { it.enabled }} cnnRunning=${cnn?.isRunning == true} " +
+                "names=${withVecs.take(8).joinToString { it.triggerName + ":" + it.voiceVectors.size }}"
+        )
+        val wantCnn = snapCmds.commands.any { it.enabled && it.voiceVectors.isNotEmpty() }
+        if (wantCnn) {
+            if (cnn?.isRunning != true) {
+                mainHandler.removeCallbacks(restartRunnable)
+                listeningNow = false
+                destroyRecognizer()
+                val l = cnn ?: Tier0CnnListener(applicationContext).also { cnn = it }
+                l.start()
+                engineLabel = "tier0-cnn"
+                Log.i(TAG, "Tier-0 CNN mic loop owns the mic (SpeechRecognizer paused)")
+                notifyUi()
+            }
+        } else {
+            val wasCnn = cnn?.isRunning == true
+            if (wasCnn) {
+                cnn?.stop()
+                engineLabel = "stopped"
+                Log.i(TAG, "No spell vectors -> Tier-0 CNN paused, SpeechRecognizer 2-step active")
+            }
+            if (wasCnn || recognizer == null) scheduleRestart(if (wasCnn) 300L else 0L)
+        }
     }
 
     private fun currentProfile(): SrProfile = profiles[profileIdx.coerceIn(0, profiles.lastIndex)]
@@ -339,8 +350,6 @@ class FastVoiceService : Service() {
             if (prof.preferOffline) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
         }
     }
 
@@ -405,6 +414,7 @@ class FastVoiceService : Service() {
         val r = recognizer ?: return
         val prof = currentProfile()
         consumedWordCount = 0
+        partialHandled = false
 
         runCatching {
             listeningNow = true
@@ -502,7 +512,15 @@ class FastVoiceService : Service() {
                     )
                 )
             }
-            notifyUi()
+            notifyUi(force = true)
+            if (isPartial && forcedCallback == null && recognizer != null && !destroyed) {
+                // Old v175 fast-path: cancel on first partial hit and re-arm a fresh one-shot session immediately.
+                partialHandled = true
+                listeningNow = false
+                consumedWordCount = 0
+                runCatching { recognizer?.cancel() }
+                scheduleRestart(60L)
+            }
             return
         }
 
@@ -510,220 +528,7 @@ class FastVoiceService : Service() {
         forcedCallback?.invoke(
             ForcedExecMetric(primary, false, "", "-", "-", missUs, 0, 0, missUs, "NO_MATCH", false, "no phrase match", consumedWordCount)
         )
-        notifyUi()
-    }
-
-    // -------------------------------------------------------------------------
-    // Forced Execution Speed Test Harness (simulates live partial speech calls)
-    // -------------------------------------------------------------------------
-
-    private fun triggerForcedTest(customPhrase: String?) {
-        if (!testRunning.compareAndSet(false, true)) {
-            Log.w(TEST_TAG, "Forced execution test already running; ignoring duplicate trigger")
-            return
-        }
-        testPool.execute {
-            try {
-                if (!customPhrase.isNullOrBlank()) {
-                    runSingleForcedPhrase(customPhrase)
-                } else {
-                    runFullThreeTestSuite()
-                }
-            } catch (t: Throwable) {
-                Log.e(TEST_TAG, "Forced execution suite crashed: ${t.message}", t)
-            } finally {
-                testRunning.set(false)
-            }
-        }
-    }
-
-    private fun runOnMainSync(block: () -> Unit) {
-        val latch = CountDownLatch(1)
-        mainHandler.post {
-            try {
-                block()
-            } finally {
-                latch.countDown()
-            }
-        }
-        latch.await(2000L, TimeUnit.MILLISECONDS)
-    }
-
-    private fun injectForcedPartial(phrase: String, resetStream: Boolean): ForcedExecMetric {
-        val ref = AtomicReference<ForcedExecMetric>()
-        val latch = CountDownLatch(1)
-        mainHandler.post {
-            if (resetStream) {
-                consumedWordCount = 0
-                lastFireKey = ""
-                lastFireAtMs = 0L
-            }
-            handleHypotheses(listOf(phrase), isPartial = true) { metric ->
-                ref.set(metric)
-                latch.countDown()
-            }
-        }
-        val completed = latch.await(4500L, TimeUnit.MILLISECONDS)
-        return ref.get() ?: ForcedExecMetric(
-            phrase, false, "", "-", "-", 0, 0, 0, 0,
-            if (completed) "NULL" else "TIMEOUT", false,
-            if (completed) "no callback" else "timed out >4500ms",
-            consumedWordCount
-        )
-    }
-
-    private fun runSingleForcedPhrase(phrase: String) {
-        Log.i(TEST_TAG, "=== FORCED SINGLE COMMAND: '$phrase' ===")
-        val m = injectForcedPartial(phrase, resetStream = true)
-        Log.i(
-            TEST_TAG,
-            "[SINGLE] '${m.inputPhrase}' -> ok=${m.ok} [${m.method}] ${m.commandName} ${m.verb} | " +
-                "match=${m.matchUs}us queue=${m.queueDelayUs}us exec=${m.execMs}ms e2e=${String.format(Locale.US, "%.2f", m.totalUs / 1000.0)}ms (${m.detail})"
-        )
-    }
-
-    private fun runFullThreeTestSuite() {
-        val idx = voiceIndex
-        val results = ArrayList<ForcedExecMetric>(8)
-
-        Log.i(TEST_TAG, "=================================================================")
-        Log.i(TEST_TAG, "=== FORCED EXECUTION 3-TEST SPEED BENCHMARK STARTING ===")
-        Log.i(TEST_TAG, "=================================================================")
-
-        // --- TEST 1: O(1) Table + Continuous Stream Live Verification ---
-        val shizukuReady = TwoStepCommands.isShizukuReady()
-        var recBefore: SpeechRecognizer? = null
-        runOnMainSync { recBefore = recognizer }
-
-        val probeWords = TwoStepCommands.tokenizeSpoken("flash on")
-        val tBench0 = SystemClock.elapsedRealtimeNanos()
-        var probeHits = 0
-        repeat(100) {
-            if (TwoStepCommands.matchTailO1(idx, probeWords, 0, isPartial = true) != null) probeHits++
-        }
-        val avgLookupUs = ((SystemClock.elapsedRealtimeNanos() - tBench0) / 100_000.0)
-        val t1Pass = idx.exactMap.isNotEmpty() && probeHits == 100
-        Log.i(
-            TEST_TAG,
-            "[TEST 1/3] ${if (t1Pass) "PASS" else "FAIL"} | O(1) phrases=${idx.exactMap.size}, cmds=${idx.items.size}, " +
-                "avgLookup=${String.format(Locale.US, "%.2f", avgLookupUs)}us (100x), " +
-                "engine=$engineLabel, recognizerAlive=${recBefore != null}, shizukuReady=$shizukuReady"
-        )
-
-        // --- TEST 2: Back-to-Back Continuous Stream ("flash on ... flash off ... open camera") ---
-        Log.i(TEST_TAG, "--- TEST 2/3: Continuous 0ms-Rearm Stream (single utterance cursor) ---")
-        runOnMainSync {
-            consumedWordCount = 0
-            lastFireKey = ""
-            lastFireAtMs = 0L
-        }
-
-        val m2a = injectForcedPartial("flash on", resetStream = false)
-        results.add(m2a)
-        logStep("2.1", m2a)
-        SystemClock.sleep(180L) // brief LED settle pause (excluded from measured latency)
-
-        val m2b = injectForcedPartial("flash on flash off", resetStream = false)
-        results.add(m2b)
-        logStep("2.2", m2b)
-        SystemClock.sleep(150L)
-
-        val m2c = injectForcedPartial("flash on flash off open camera", resetStream = false)
-        results.add(m2c)
-        logStep("2.3", m2c)
-
-        var recAfterT2: SpeechRecognizer? = null
-        runOnMainSync { recAfterT2 = recognizer }
-        val sameRecognizer = (recBefore != null && recBefore === recAfterT2)
-        val cursorProgressed = (m2a.cursorAfter == 2 && m2b.cursorAfter == 4 && m2c.cursorAfter == 6)
-        val t2Pass = m2a.ok && m2b.ok && m2c.ok && cursorProgressed
-        Log.i(
-            TEST_TAG,
-            "[TEST 2/3] ${if (t2Pass) "PASS" else "FAIL"} | back-to-back 3/3 ok=${m2a.ok}/${m2b.ok}/${m2c.ok}, " +
-                "cursor=${m2a.cursorAfter}->${m2b.cursorAfter}->${m2c.cursorAfter}, " +
-                "rearmDelayMs=0, sameRecognizerInstance=$sameRecognizer"
-        )
-
-        // Allow Camera activity launched in 2.3 to reach foreground before closing it in Test 3
-        SystemClock.sleep(500L)
-
-        // --- TEST 3: "open flash" Fallback + Privileged Toggles ---
-        Log.i(TEST_TAG, "--- TEST 3/3: 'open flash' Fallback + Privileged Toggles ---")
-        val flashItem = idx.items.firstOrNull { it.id == "flash" }
-        val darkItem = idx.items.firstOrNull { it.id == "dark_mode" }
-        val dndItem = idx.items.firstOrNull { it.id == "dnd" }
-        val origDark = darkItem?.readState?.invoke(applicationContext)
-        val origDnd = dndItem?.readState?.invoke(applicationContext)
-
-        // Close camera first so Camera2 hardware lock doesn't block 'open flash' torch mode
-        val m3a = injectForcedPartial("close camera", resetStream = true)
-        results.add(m3a)
-        logStep("3.1", m3a)
-        SystemClock.sleep(650L)
-
-        val m3b = injectForcedPartial("open flash", resetStream = true)
-        results.add(m3b)
-        logStep("3.2", m3b)
-        SystemClock.sleep(180L)
-
-        val m3c = injectForcedPartial("dark mode on", resetStream = true)
-        results.add(m3c)
-        logStep("3.3", m3c)
-        SystemClock.sleep(180L)
-
-        val m3d = injectForcedPartial("do not disturb on", resetStream = true)
-        results.add(m3d)
-        logStep("3.4", m3d)
-
-        val t3OkCount = listOf(m3a, m3b, m3c, m3d).count { it.ok }
-        val t3Pass = (t3OkCount == 4)
-        Log.i(TEST_TAG, "[TEST 3/3] ${if (t3Pass) "PASS" else "PARTIAL ($t3OkCount/4)"} | close camera=${m3a.method}(${m3a.execMs}ms), open flash=${m3b.method}(${m3b.execMs}ms), dark mode=${m3c.method}(${m3c.execMs}ms), dnd=${m3d.method}(${m3d.execMs}ms)")
-
-        // --- SUMMARY ---
-        val matchedAll = results.filter { it.matched }
-        val avgMatchUs = if (matchedAll.isNotEmpty()) matchedAll.map { it.matchUs }.average() else 0.0
-        val avgExecMs = if (matchedAll.isNotEmpty()) matchedAll.map { it.execMs }.average() else 0.0
-        val avgE2eMs = if (matchedAll.isNotEmpty()) matchedAll.map { it.totalUs / 1000.0 }.average() else 0.0
-        val okTotal = results.count { it.ok }
-
-        Log.i(TEST_TAG, "=================================================================")
-        Log.i(
-            TEST_TAG,
-            "=== SUMMARY: $okTotal/${results.size} OK | " +
-                "avgMatch=${String.format(Locale.US, "%.1f", avgMatchUs)}us | " +
-                "avgExec=${String.format(Locale.US, "%.1f", avgExecMs)}ms | " +
-                "avgE2E=${String.format(Locale.US, "%.2f", avgE2eMs)}ms ==="
-        )
-        Log.i(TEST_TAG, "=================================================================")
-
-        // Cleanly restore torch / dark mode / DND states after benchmark completes
-        SystemClock.sleep(250L)
-        execPool.execute {
-            if (flashItem != null) TwoStepCommands.execute(applicationContext, flashItem, false)
-            if (darkItem != null && origDark == false) TwoStepCommands.execute(applicationContext, darkItem, false)
-            if (dndItem != null && origDnd == false) TwoStepCommands.execute(applicationContext, dndItem, false)
-            Log.i(TEST_TAG, "Restored post-test states (flash=OFF, dark=${origDark ?: "unchanged"}, dnd=${origDnd ?: "unchanged"})")
-        }
-
-        // Reset cursor cleanly for live microphone listening
-        runOnMainSync {
-            consumedWordCount = 0
-            lastFireKey = ""
-            lastFireAtMs = 0L
-        }
-
-        lastExecution = "BENCH $okTotal/${results.size} OK | match ${String.format(Locale.US, "%.0f", avgMatchUs)}us | exec ${String.format(Locale.US, "%.1f", avgExecMs)}ms | E2E ${String.format(Locale.US, "%.1f", avgE2eMs)}ms"
-        execSeq.incrementAndGet()
-        notifyUi()
-    }
-
-    private fun logStep(stepId: String, m: ForcedExecMetric) {
-        Log.i(
-            TEST_TAG,
-            "[STEP $stepId] '${m.inputPhrase}' -> ok=${m.ok} [${m.method}] ${m.commandName} ${m.verb} | " +
-                "match=${m.matchUs}us queue=${m.queueDelayUs}us exec=${m.execMs}ms " +
-                "e2e=${String.format(Locale.US, "%.2f", m.totalUs / 1000.0)}ms cursor=${m.cursorAfter} (${m.detail})"
-        )
+        notifyUi(force = false)
     }
 
     private val recListener = object : RecognitionListener {
@@ -745,12 +550,14 @@ class FastVoiceService : Service() {
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
+            if (partialHandled) return
             val list = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return
             if (list.isNotEmpty()) handleHypotheses(list, isPartial = true)
         }
 
         override fun onResults(results: Bundle?) {
             listeningNow = false
+            if (partialHandled) return
             val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             if (!list.isNullOrEmpty()) handleHypotheses(list, isPartial = false)
             consumedWordCount = 0
@@ -759,6 +566,7 @@ class FastVoiceService : Service() {
 
         override fun onError(error: Int) {
             listeningNow = false
+            if (partialHandled) return
             consumedWordCount = 0
             if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                 scheduleRestart(60L)

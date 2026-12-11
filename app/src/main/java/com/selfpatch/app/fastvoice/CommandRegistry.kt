@@ -145,21 +145,29 @@ object CommandRegistry {
             val pm = ctx.packageManager
             val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val resolved = pm.queryIntentActivities(query, 0)
-            preWarmedAppIntents.clear()
-            installedAppLabels.clear()
+            val nextIntents = HashMap<String, Intent>(resolved.size * 2)
+            val nextLabels = HashMap<String, String>(resolved.size * 2)
             for (ri in resolved) {
-                val pkg = ri.activityInfo?.packageName ?: continue
+                val ai = ri.activityInfo ?: continue
+                val pkg = ai.packageName ?: continue
                 val label = ri.loadLabel(pm)?.toString()?.trim().orEmpty()
-                val launch = pm.getLaunchIntentForPackage(pkg)?.apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-                } ?: continue
-                preWarmedAppIntents[pkg.lowercase(Locale.US)] = launch
+                // Build the launch intent straight from the resolved component: no per-app binder round-trip.
+                val launch = Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setClassName(pkg, ai.name)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                nextIntents.putIfAbsent(pkg.lowercase(Locale.US), launch)
                 if (label.isNotEmpty()) {
                     val low = label.lowercase(Locale.US)
-                    preWarmedAppIntents[low] = launch
-                    installedAppLabels[low] = pkg
+                    nextIntents[low] = launch
+                    nextLabels[low] = pkg
                 }
             }
+            // Swap in without an empty window so concurrent resolvePreWarmedIntent() never misses.
+            preWarmedAppIntents.keys.retainAll(nextIntents.keys)
+            preWarmedAppIntents.putAll(nextIntents)
+            installedAppLabels.keys.retainAll(nextLabels.keys)
+            installedAppLabels.putAll(nextLabels)
             Log.i(TAG, "Pre-warmed ${installedAppLabels.size} launcher intents + torchId=$torchCameraId")
         }.onFailure { Log.w(TAG, "App intent pre-warm warning: ${it.message}") }
     }

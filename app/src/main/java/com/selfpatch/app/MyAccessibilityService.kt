@@ -19,7 +19,8 @@ class MyAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         isRunning = true
-        CommandRegistry.init(this)
+        val warmCtx = applicationContext
+        Thread({ CommandRegistry.init(warmCtx) }, "SelfPatchWarm").start()
         Log.i(TAG, "AccessibilityService connected -> starting 2-step voice listener")
         FastVoiceService.startSafely(this)
     }

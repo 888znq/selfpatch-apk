@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.text.Editable
@@ -13,6 +14,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -23,6 +25,7 @@ import com.selfpatch.app.fastvoice.TwoStepCategory
 import com.selfpatch.app.fastvoice.TwoStepCommands
 import com.selfpatch.app.fastvoice.TwoStepItem
 import com.selfpatch.app.fastvoice.TwoStepKind
+import com.selfpatch.app.ui.VoiceOrbView
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -54,6 +57,17 @@ class MainActivity : Activity() {
     private var activeTab = FilterTab.ALL
     private var searchQuery = ""
     private var lastSeenExecSeq = -1L
+    private var showingSettings = false
+    @Volatile private var cachedShizukuReady = false
+    private var cachedOnOffCount = 0
+    private var cachedOpenCloseCount = 0
+
+    private lateinit var homeView: LinearLayout
+    private lateinit var settingsView: LinearLayout
+    private lateinit var voiceOrb: VoiceOrbView
+    private lateinit var orbStatusLine: TextView
+    private lateinit var orbHeardLine: TextView
+    private lateinit var orbResultLine: TextView
 
     private lateinit var btnVoiceToggle: Button
     private lateinit var summaryLine: TextView
@@ -68,27 +82,53 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         dp = resources.displayMetrics.density
 
-        CommandRegistry.init(this)
         buildLayout()
-        reloadCommands()
+        ensureMicAndStartVoice()
+
+        execPool.execute {
+            CommandRegistry.init(this)
+            val loaded = TwoStepCommands.fetchAll(this)
+            val shiz = TwoStepCommands.isShizukuReady()
+            runOnUiThread {
+                allItems = loaded
+                cachedOnOffCount = loaded.count { it.kind == TwoStepKind.ON_OFF }
+                cachedOpenCloseCount = loaded.count { it.kind == TwoStepKind.OPEN_CLOSE }
+                cachedShizukuReady = shiz
+                updateSummary()
+                if (showingSettings) renderList()
+            }
+        }
 
         FastVoiceService.onUiUpdate = {
             runOnUiThread {
-                updateSummary()
+                updateLiveStatus()
                 val curSeq = FastVoiceService.execSeq.get()
                 if (curSeq != lastSeenExecSeq) {
                     lastSeenExecSeq = curSeq
-                    window.decorView.postDelayed({ renderList() }, 200L)
+                    voiceOrb.triggerPulse()
+                    if (showingSettings) {
+                        window.decorView.postDelayed({ renderList() }, 200L)
+                    }
                 }
             }
         }
-        ensureMicAndStartVoice()
     }
 
     override fun onResume() {
         super.onResume()
-        updateSummary()
-        renderList()
+        refreshSystemBadgesAsync()
+        updateLiveStatus()
+        if (showingSettings) renderList()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (showingSettings) {
+            setSettingsVisible(false)
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
     }
 
     override fun onDestroy() {
@@ -98,43 +138,177 @@ class MainActivity : Activity() {
 
     private fun px(v: Int): Int = (v * dp).toInt()
 
+    private fun setSettingsVisible(show: Boolean) {
+        showingSettings = show
+        homeView.visibility = if (show) View.GONE else View.VISIBLE
+        settingsView.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) renderList()
+        updateSummary()
+    }
+
+    private fun toggleVoiceEngine() {
+        if (FastVoiceService.isRunning) {
+            FastVoiceService.stop(this)
+        } else {
+            ensureMicAndStartVoice()
+        }
+        voiceOrb.triggerPulse()
+        window.decorView.postDelayed({ updateSummary() }, 250L)
+    }
+
+    private fun pillBackground(fill: Int, stroke: Int, radiusDp: Float = 18f): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fill)
+            setStroke(px(1).coerceAtLeast(2), stroke)
+            cornerRadius = radiusDp * dp
+        }
+
     private fun buildLayout() {
-        val root = LinearLayout(this).apply {
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(BG)
+        }
+
+        // ---- 1. Home Screen: Centered Voice Orb + Settings Button ----
+        homeView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(BG)
+            setPadding(px(16), px(38), px(16), px(22))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val homeTop = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val brandTitle = TextView(this).apply {
+            text = "VANI"
+            setTextColor(ACCENT)
+            textSize = 15f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            letterSpacing = 0.14f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnSettings = Button(this).apply {
+            text = "⚙ SETTINGS"
+            setTextColor(TEXT_PRI)
+            background = pillBackground(SURFACE, Color.parseColor("#263244"), 18f)
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(px(14), px(8), px(14), px(8))
+            setOnClickListener { setSettingsVisible(true) }
+        }
+        homeTop.addView(brandTitle)
+        homeTop.addView(btnSettings)
+        homeView.addView(homeTop)
+
+        val orbStage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        voiceOrb = VoiceOrbView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(px(230), px(230))
+            setOnClickListener { toggleVoiceEngine() }
+        }
+        orbStatusLine = TextView(this).apply {
+            text = "LISTENING"
+            setTextColor(ACCENT)
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            letterSpacing = 0.1f
+            gravity = Gravity.CENTER
+            setPadding(0, px(14), 0, px(4))
+        }
+        orbHeardLine = TextView(this).apply {
+            text = "\"(listening...)\""
+            setTextColor(TEXT_PRI)
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            setPadding(px(12), px(4), px(12), px(4))
+        }
+        orbStage.addView(voiceOrb)
+        orbStage.addView(orbStatusLine)
+        orbStage.addView(orbHeardLine)
+        homeView.addView(orbStage)
+
+        orbResultLine = TextView(this).apply {
+            text = "Tap the orb to pause/resume · Tap Settings for all commands"
+            setTextColor(TEXT_SEC)
+            background = pillBackground(SURFACE, Color.parseColor("#1D2635"), 12f)
+            textSize = 10.5f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            setPadding(px(12), px(10), px(12), px(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        homeView.addView(orbResultLine)
+
+        // ---- 2. Settings & 2-Step Commands Screen (hidden until Settings tapped) ----
+        settingsView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(BG)
             setPadding(px(10), px(34), px(10), px(10))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         }
 
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        val btnBack = makeBtn("← ORB", TEXT_PRI, SURFACE) {
+            setSettingsVisible(false)
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).apply {
+                marginStart = 0
+                marginEnd = px(6)
+            }
+        }
         val title = TextView(this).apply {
-            text = "2 STEP COMMANDS"
+            text = "SETTINGS"
             setTextColor(ACCENT)
-            textSize = 14.5f
+            textSize = 14f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        btnVoiceToggle = makeBtn("MIC:ON", BG, ACCENT) {
-            if (FastVoiceService.isRunning) {
-                FastVoiceService.stop(this)
-            } else {
-                ensureMicAndStartVoice()
-            }
-            window.decorView.postDelayed({ updateSummary() }, 250L)
-        }
+        btnVoiceToggle = makeBtn("MIC:ON", BG, ACCENT) { toggleVoiceEngine() }
         val btnRefresh = makeBtn("SYNC", TEXT_PRI, SURFACE) {
             CommandRegistry.refreshPreWarmedApps(this)
             reloadCommands()
             FastVoiceService.refreshCommands()
             resultLine.text = "Refreshed settings & installed apps"
         }
+        head.addView(btnBack)
         head.addView(title)
         head.addView(btnVoiceToggle)
         head.addView(btnRefresh)
-        root.addView(head)
+        settingsView.addView(head)
 
         summaryLine = TextView(this).apply {
             setTextColor(TEXT_SEC)
@@ -165,9 +339,9 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = px(6) }
         }
-        root.addView(summaryLine)
-        root.addView(heardLine)
-        root.addView(resultLine)
+        settingsView.addView(summaryLine)
+        settingsView.addView(heardLine)
+        settingsView.addView(resultLine)
 
         val tabs = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -182,7 +356,7 @@ class MainActivity : Activity() {
         tabs.addView(tabAll)
         tabs.addView(tabOnOff)
         tabs.addView(tabOpenClose)
-        root.addView(tabs)
+        settingsView.addView(tabs)
 
         val searchBox = EditText(this).apply {
             hint = "Filter (e.g. wifi, flash, camera, maps)..."
@@ -206,15 +380,17 @@ class MainActivity : Activity() {
                 override fun afterTextChanged(s: Editable?) {}
             })
         }
-        root.addView(searchBox)
+        settingsView.addView(searchBox)
 
         listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(this).apply {
             addView(listContainer)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        root.addView(scroll)
+        settingsView.addView(scroll)
 
+        root.addView(homeView)
+        root.addView(settingsView)
         setContentView(root)
     }
 
@@ -244,10 +420,25 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun refreshSystemBadgesAsync() {
+        execPool.execute {
+            cachedShizukuReady = TwoStepCommands.isShizukuReady()
+            runOnUiThread { updateSummary() }
+        }
+    }
+
     private fun reloadCommands() {
-        allItems = TwoStepCommands.fetchAll(this)
-        updateSummary()
-        renderList()
+        execPool.execute {
+            val loaded = TwoStepCommands.fetchAll(this)
+            cachedShizukuReady = TwoStepCommands.isShizukuReady()
+            runOnUiThread {
+                allItems = loaded
+                cachedOnOffCount = loaded.count { it.kind == TwoStepKind.ON_OFF }
+                cachedOpenCloseCount = loaded.count { it.kind == TwoStepKind.OPEN_CLOSE }
+                updateSummary()
+                if (showingSettings) renderList()
+            }
+        }
     }
 
     private fun setTab(tab: FilterTab) {
@@ -263,22 +454,51 @@ class MainActivity : Activity() {
         btn.setTextColor(if (selected) BG else TEXT_PRI)
     }
 
+    private fun updateLiveStatus() {
+        val voiceOn = FastVoiceService.isRunning
+        val hasErr = FastVoiceService.lastError.isNotBlank()
+        voiceOrb.setOrbState(voiceOn, hasErr)
+
+        val statusTxt = when {
+            hasErr -> "ERROR · ${FastVoiceService.lastError}"
+            voiceOn -> "LISTENING · ${FastVoiceService.engineLabel}"
+            else -> "PAUSED · TAP ORB TO START"
+        }
+        if (orbStatusLine.text != statusTxt) {
+            orbStatusLine.text = statusTxt
+            orbStatusLine.setTextColor(
+                when {
+                    hasErr -> DANGER
+                    voiceOn -> ACCENT
+                    else -> TEXT_SEC
+                }
+            )
+        }
+        val heardTxt = "\"${FastVoiceService.lastHeard}\""
+        if (orbHeardLine.text != heardTxt) orbHeardLine.text = heardTxt
+        val execTxt = FastVoiceService.lastExecution
+        if (orbResultLine.text != execTxt) orbResultLine.text = execTxt
+
+        if (showingSettings) {
+            val errPart = if (hasErr) " [${FastVoiceService.lastError}]" else ""
+            val hLine = "HEARD (${FastVoiceService.engineLabel}): \"${FastVoiceService.lastHeard}\"$errPart"
+            if (heardLine.text != hLine) heardLine.text = hLine
+            if (resultLine.text != execTxt) resultLine.text = execTxt
+        }
+    }
+
     private fun updateSummary() {
-        val onOffCount = allItems.count { it.kind == TwoStepKind.ON_OFF }
-        val openCloseCount = allItems.count { it.kind == TwoStepKind.OPEN_CLOSE }
+        updateLiveStatus()
+        val voiceOn = FastVoiceService.isRunning
         val a11y = if (MyAccessibilityService.isRunning) "OK" else "OFF"
         val sec = if (checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED) "OK" else "NO"
-        val shizuku = if (TwoStepCommands.isShizukuReady()) "OK" else "OFF"
-        val voiceOn = FastVoiceService.isRunning
+        val shizuku = if (cachedShizukuReady) "OK" else "OFF"
 
         btnVoiceToggle.text = if (voiceOn) "MIC:ON" else "MIC:OFF"
         btnVoiceToggle.setBackgroundColor(if (voiceOn) ACCENT else DANGER)
         btnVoiceToggle.setTextColor(if (voiceOn) BG else TEXT_PRI)
 
-        summaryLine.text = "TOTAL:${allItems.size} ($onOffCount ON/OFF · $openCloseCount OPEN/CLOSE) | A11Y:$a11y SEC:$sec SHIZ:$shizuku"
-        val errPart = if (FastVoiceService.lastError.isNotBlank()) " [${FastVoiceService.lastError}]" else ""
-        heardLine.text = "HEARD (${FastVoiceService.engineLabel}): \"${FastVoiceService.lastHeard}\"$errPart"
-        resultLine.text = FastVoiceService.lastExecution
+        summaryLine.text = "TOTAL:${allItems.size} ($cachedOnOffCount ON/OFF · $cachedOpenCloseCount OPEN/CLOSE) | A11Y:$a11y SEC:$sec SHIZ:$shizuku"
     }
 
     private fun renderList() {
