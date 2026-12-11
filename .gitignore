@@ -25,3 +25,7 @@ t0cmd.bat
 
 # Bundled local LLM (too large for GitHub 100MB limit)
 app/src/main/assets/models/*.task
+secrets.local.json
+keys.txt
+repo_dump*.txt
+ai_context_bundle*.txt

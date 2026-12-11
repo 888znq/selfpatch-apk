@@ -1,10 +1,21 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
 
-val verCode = (project.findProperty("verCode") as String?)?.toIntOrNull() ?: 1
-val verName = (project.findProperty("verName") as String?) ?: "1.0.0"
+val verCode = (project.findProperty("verCode") as String?)?.toIntOrNull() ?: 2
+val verName = (project.findProperty("verName") as String?) ?: "2.0.0-fastvoice"
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val localGeminiKey = (localProps.getProperty("gemini.api.key") ?: "")
+    .trim()
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
 
 android {
     namespace = "com.selfpatch.app"
@@ -16,6 +27,7 @@ android {
         targetSdk = 34
         versionCode = verCode
         versionName = verName
+        buildConfigField("String", "GEMINI_API_KEY", "\"$localGeminiKey\"")
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -48,7 +60,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("onnx", "task", "tflite", "bin")
+        noCompress += listOf("tflite", "bin")
     }
 
     packaging {
@@ -69,12 +81,9 @@ android {
 
 dependencies {
     implementation("org.tensorflow:tensorflow-lite:2.16.1")
-    implementation("com.google.mediapipe:tasks-genai:0.10.22")
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.webkit:webkit:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
-    if (file("libs/sherpa-onnx-2.0.3.aar").exists()) { implementation(files("libs/sherpa-onnx-2.0.3.aar")) }
 }
