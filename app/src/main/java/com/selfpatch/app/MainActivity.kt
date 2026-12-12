@@ -2,13 +2,26 @@ package com.selfpatch.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
+import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.StatFs
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
@@ -19,14 +32,24 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import com.selfpatch.app.fastvoice.ActionSpec
+import com.selfpatch.app.fastvoice.CommandRecord
 import com.selfpatch.app.fastvoice.CommandRegistry
+import com.selfpatch.app.fastvoice.CommandRouter
 import com.selfpatch.app.fastvoice.FastVoiceService
-import com.selfpatch.app.fastvoice.TwoStepCategory
+import com.selfpatch.app.fastvoice.GeminiLearnerService
+import com.selfpatch.app.fastvoice.GeminiLiveVoiceSession
+import com.selfpatch.app.fastvoice.GeminiMultiTaskBench
+import com.selfpatch.app.fastvoice.TeachOverlayController
 import com.selfpatch.app.fastvoice.TwoStepCommands
 import com.selfpatch.app.fastvoice.TwoStepItem
 import com.selfpatch.app.fastvoice.TwoStepKind
-import com.selfpatch.app.ui.VoiceOrbView
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.Executors
 
 /**
@@ -34,48 +57,105 @@ import java.util.concurrent.Executors
  */
 class MainActivity : Activity() {
 
-    private enum class FilterTab { ALL, ON_OFF, OPEN_CLOSE }
-
     companion object {
-        private val BG = Color.parseColor("#0B0E14")
-        private val SURFACE = Color.parseColor("#131822")
-        private val ROW_ALT = Color.parseColor("#10151F")
+        private val BG = Color.parseColor("#000432")
+        private val SURFACE = Color.parseColor("#0B1045")
+        private val ROW_ALT = Color.parseColor("#060A3A")
         private val ACCENT = Color.parseColor("#00F5D4")
-        private val OFF_BG = Color.parseColor("#1F2633")
+        private val GREEN = Color.parseColor("#00FF85")
+        private val OFF_BG = Color.parseColor("#181E52")
         private val WARN = Color.parseColor("#FFD166")
-        private val DANGER = Color.parseColor("#FF4D6D")
-        private val TEXT_PRI = Color.parseColor("#EEF2F6")
-        private val TEXT_SEC = Color.parseColor("#8B949E")
+        private val DANGER = Color.parseColor("#FF3D5A")
+        private val TEXT_PRI = Color.parseColor("#EEF4FF")
+        private val TEXT_SEC = Color.parseColor("#93A6C8")
     }
 
     private var dp = 1f
     private val execPool = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "TwoStepExec").apply { isDaemon = true }
+        Thread(r, "AllTasksExec").apply { isDaemon = true }
     }
 
-    private var allItems: List<TwoStepItem> = emptyList()
-    private var activeTab = FilterTab.ALL
+    private data class RoutineEntry(val key: String, val label: String)
+
+    private val routineItems = listOf(
+        RoutineEntry("hydrate", "Hydrate"),
+        RoutineEntry("face_wash", "Face wash"),
+        RoutineEntry("face_wipe", "Face wipe"),
+        RoutineEntry("cook", "Cooking"),
+        RoutineEntry("trade", "Trading"),
+        RoutineEntry("sleep", "Sleep")
+    )
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val istZone = TimeZone.getTimeZone("Asia/Kolkata")
+    private val timeFmt = SimpleDateFormat("HHmmss", Locale.US)
+    private val dayFmt = SimpleDateFormat("EEEE", Locale.ENGLISH)
+    private val dateFmt = SimpleDateFormat("dd - MMMM - yyyy", Locale.ENGLISH)
+    private val dayKeyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+
+    private var twoStepItems: List<TwoStepItem> = emptyList()
+    private var multiStepTasks: List<CommandRecord> = emptyList()
     private var searchQuery = ""
     private var lastSeenExecSeq = -1L
     private var showingSettings = false
+    private var routineLocked = false
+    private val routineDone = LinkedHashMap<String, Boolean>()
     @Volatile private var cachedShizukuReady = false
-    private var cachedOnOffCount = 0
-    private var cachedOpenCloseCount = 0
+
+    private val registryListener: () -> Unit = {
+        runOnUiThread {
+            refreshSavedMultiStepList()
+            updateSummary()
+            if (showingSettings) renderList()
+        }
+    }
+
+    private val clockTicker = object : Runnable {
+        override fun run() {
+            updateClockAndTelemetry()
+            val delayMs = (1000L - (System.currentTimeMillis() % 1000L)).coerceIn(80L, 1000L)
+            mainHandler.postDelayed(this, delayMs)
+        }
+    }
 
     private lateinit var homeView: LinearLayout
     private lateinit var settingsView: LinearLayout
-    private lateinit var voiceOrb: VoiceOrbView
-    private lateinit var orbStatusLine: TextView
-    private lateinit var orbHeardLine: TextView
-    private lateinit var orbResultLine: TextView
+    private lateinit var dashTimeView: TextView
+    private lateinit var dashDayView: TextView
+    private lateinit var dashDateView: TextView
+    private lateinit var dashBatValue: TextView
+    private lateinit var dashBatSub: TextView
+    private lateinit var dashBatFillGreen: View
+    private lateinit var dashBatFillRed: View
+    private lateinit var dashNetValue: TextView
+    private lateinit var dashNetSub: TextView
+    private lateinit var dashEngineBadge: TextView
+    private lateinit var dashTasksCount: TextView
+    private lateinit var dashRamValue: TextView
+    private lateinit var dashRamSub: TextView
+    private lateinit var dashRamFillGreen: View
+    private lateinit var dashRamFillRed: View
+    private lateinit var dashCpuValue: TextView
+    private lateinit var dashCpuSub: TextView
+    private lateinit var dashCpuFillGreen: View
+    private lateinit var dashCpuFillRed: View
+    private lateinit var dashTradeState: TextView
+    private lateinit var dashTradeCountdown: TextView
+    private lateinit var dashTradeSub: TextView
+    private lateinit var dashTradeFillGreen: View
+    private lateinit var dashTradeFillRed: View
+    private lateinit var dashRoutineCount: TextView
+    private lateinit var dashRoutineLockBtn: Button
+    private lateinit var dashRoutineFillGreen: View
+    private lateinit var dashRoutineFillRed: View
+    private lateinit var dashRoutineGrid: LinearLayout
+    private lateinit var dashHeardLine: TextView
+    private lateinit var dashResultLine: TextView
 
     private lateinit var btnVoiceToggle: Button
     private lateinit var summaryLine: TextView
     private lateinit var heardLine: TextView
     private lateinit var resultLine: TextView
-    private lateinit var tabAll: Button
-    private lateinit var tabOnOff: Button
-    private lateinit var tabOpenClose: Button
     private lateinit var listContainer: LinearLayout
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -87,15 +167,28 @@ class MainActivity : Activity() {
 
         execPool.execute {
             CommandRegistry.init(this)
+            GeminiLearnerService.init(this)
             val loaded = TwoStepCommands.fetchAll(this)
             val shiz = TwoStepCommands.isShizukuReady()
             runOnUiThread {
-                allItems = loaded
-                cachedOnOffCount = loaded.count { it.kind == TwoStepKind.ON_OFF }
-                cachedOpenCloseCount = loaded.count { it.kind == TwoStepKind.OPEN_CLOSE }
+                twoStepItems = loaded
+                refreshSavedMultiStepList()
                 cachedShizukuReady = shiz
+                CommandRegistry.addListener(registryListener)
+                TeachOverlayController.attach(this)
                 updateSummary()
                 if (showingSettings) renderList()
+            }
+        }
+
+        GeminiLearnerService.onSessionUpdated = { _, status ->
+            runOnUiThread {
+                updateLiveStatus()
+                if (showingSettings) {
+                    resultLine.text = status
+                    refreshSavedMultiStepList()
+                    renderList()
+                }
             }
         }
 
@@ -105,7 +198,6 @@ class MainActivity : Activity() {
                 val curSeq = FastVoiceService.execSeq.get()
                 if (curSeq != lastSeenExecSeq) {
                     lastSeenExecSeq = curSeq
-                    voiceOrb.triggerPulse()
                     if (showingSettings) {
                         window.decorView.postDelayed({ renderList() }, 200L)
                     }
@@ -117,8 +209,17 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshSystemBadgesAsync()
+        refreshSavedMultiStepList()
+        TeachOverlayController.attach(this)
         updateLiveStatus()
+        mainHandler.removeCallbacks(clockTicker)
+        clockTicker.run()
         if (showingSettings) renderList()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        mainHandler.removeCallbacks(clockTicker)
     }
 
     @Deprecated("Deprecated in Java")
@@ -132,17 +233,29 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(clockTicker)
+        CommandRegistry.removeListener(registryListener)
+        GeminiLearnerService.onSessionUpdated = null
         FastVoiceService.onUiUpdate = null
         super.onDestroy()
     }
 
-    private fun px(v: Int): Int = (v * dp).toInt()
+    private fun px(v: Int): Int = (v * dp).toInt().coerceAtLeast(1)
+
+    private fun refreshSavedMultiStepList() {
+        multiStepTasks = CommandRegistry.snapshot().commands.filter {
+            it.preWarmedAction is ActionSpec.RecordedMacroAction
+        }
+    }
 
     private fun setSettingsVisible(show: Boolean) {
         showingSettings = show
         homeView.visibility = if (show) View.GONE else View.VISIBLE
         settingsView.visibility = if (show) View.VISIBLE else View.GONE
-        if (show) renderList()
+        if (show) {
+            refreshSavedMultiStepList()
+            renderList()
+        }
         updateSummary()
     }
 
@@ -152,124 +265,499 @@ class MainActivity : Activity() {
         } else {
             ensureMicAndStartVoice()
         }
-        voiceOrb.triggerPulse()
         window.decorView.postDelayed({ updateSummary() }, 250L)
     }
 
-    private fun pillBackground(fill: Int, stroke: Int, radiusDp: Float = 18f): GradientDrawable =
+    private fun cardBackground(fill: Int = SURFACE, stroke: Int = Color.parseColor("#182266")): GradientDrawable =
         GradientDrawable().apply {
             setColor(fill)
             setStroke(px(1).coerceAtLeast(2), stroke)
-            cornerRadius = radiusDp * dp
+            cornerRadius = 4f * dp
         }
 
     private fun buildLayout() {
+        val gap = px(2).coerceAtLeast(2)
         val root = FrameLayout(this).apply {
             setBackgroundColor(BG)
         }
 
-        // ---- 1. Home Screen: Centered Voice Orb + Settings Button ----
+        // ---- 1. Home Screen: Zero-Animation Glanceable Information Dashboard ----
         homeView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(BG)
-            setPadding(px(16), px(38), px(16), px(22))
+            setPadding(gap * 2, px(34), gap * 2, gap * 3)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
 
-        val homeTop = LinearLayout(this).apply {
+        // Top thin utility header
+        val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(4), px(2), px(4), px(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = gap }
+        }
+        dashEngineBadge = TextView(this).apply {
+            text = "AUTO · FASTEST O(1)"
+            setTextColor(GREEN)
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            letterSpacing = 0.08f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnBench = makeBtn("BENCH", BG, ACCENT) {
+            if (GeminiMultiTaskBench.isRunning()) {
+                GeminiMultiTaskBench.stop()
+            } else {
+                GeminiMultiTaskBench.runFullSuite(this)
+            }
+        }.apply {
+            setOnLongClickListener {
+                val labels = GeminiMultiTaskBench.SUITE.mapIndexed { i, c -> "${i + 1}. ${c.prompt}" }.toTypedArray()
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Force Single Gemini Multi-Task")
+                    .setItems(labels) { _, which -> GeminiMultiTaskBench.runSingleByIndex(this@MainActivity, which) }
+                    .setNegativeButton("Close", null)
+                    .show()
+                true
+            }
+        }
+        val btnAllTasks = makeBtn("ALL TASKS", TEXT_PRI, SURFACE) { setSettingsVisible(true) }
+        topBar.addView(dashEngineBadge)
+        topBar.addView(btnBench)
+        topBar.addView(btnAllTasks)
+        homeView.addView(topBar)
+
+        val dashCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
-        val brandTitle = TextView(this).apply {
-            text = "VANI"
-            setTextColor(ACCENT)
-            textSize = 15f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            letterSpacing = 0.14f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val btnSettings = Button(this).apply {
-            text = "⚙ SETTINGS"
-            setTextColor(TEXT_PRI)
-            background = pillBackground(SURFACE, Color.parseColor("#263244"), 18f)
-            textSize = 11f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            minHeight = 0
-            minimumHeight = 0
-            minWidth = 0
-            minimumWidth = 0
-            setPadding(px(14), px(8), px(14), px(8))
-            setOnClickListener { setSettingsVisible(true) }
-        }
-        homeTop.addView(brandTitle)
-        homeTop.addView(btnSettings)
-        homeView.addView(homeTop)
-
-        val orbStage = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+        val dashScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(dashCol)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             )
         }
-        voiceOrb = VoiceOrbView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(px(230), px(230))
-            setOnClickListener { toggleVoiceEngine() }
+        homeView.addView(dashScroll)
+
+        // 1) Hero Clock & Date Card (HHMMSS + Full Day + DD - Month - YYYY)
+        val heroCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = cardBackground(SURFACE, ACCENT)
+            setPadding(px(10), px(16), px(10), px(16))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = gap }
         }
-        orbStatusLine = TextView(this).apply {
-            text = "LISTENING"
-            setTextColor(ACCENT)
-            textSize = 11.5f
+        dashTimeView = TextView(this).apply {
+            text = "000000"
+            setTextColor(TEXT_PRI)
+            textSize = 54f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
-            letterSpacing = 0.1f
+            letterSpacing = 0.12f
             gravity = Gravity.CENTER
-            setPadding(0, px(14), 0, px(4))
         }
-        orbHeardLine = TextView(this).apply {
-            text = "\"(listening...)\""
-            setTextColor(TEXT_PRI)
-            textSize = 13f
+        dashDayView = TextView(this).apply {
+            text = "Saturday"
+            setTextColor(GREEN)
+            textSize = 21f
             typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            letterSpacing = 0.06f
             gravity = Gravity.CENTER
-            setPadding(px(12), px(4), px(12), px(4))
+            setPadding(0, px(6), 0, px(3))
         }
-        orbStage.addView(voiceOrb)
-        orbStage.addView(orbStatusLine)
-        orbStage.addView(orbHeardLine)
-        homeView.addView(orbStage)
+        dashDateView = TextView(this).apply {
+            text = "12 - December - 2026"
+            setTextColor(ACCENT)
+            textSize = 17f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        }
+        heroCard.addView(dashTimeView)
+        heroCard.addView(dashDayView)
+        heroCard.addView(dashDateView)
+        dashCol.addView(heroCard)
 
-        orbResultLine = TextView(this).apply {
-            text = "Tap the orb to pause/resume · Tap Settings for all commands"
+        // 2) Telemetry Row 1: Battery + Network & Core
+        val teleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = gap }
+        }
+
+        val batCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBackground()
+            setPadding(px(9), px(8), px(9), px(7))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = gap
+            }
+        }
+        batCard.addView(TextView(this).apply {
+            text = "BATTERY"
             setTextColor(TEXT_SEC)
-            background = pillBackground(SURFACE, Color.parseColor("#1D2635"), 12f)
+            textSize = 9f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        dashBatValue = TextView(this).apply {
+            text = "--%"
+            setTextColor(GREEN)
+            textSize = 19f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, px(1), 0, px(1))
+        }
+        dashBatSub = TextView(this).apply {
+            text = "READING..."
+            setTextColor(TEXT_SEC)
+            textSize = 9f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, 0, 0, px(5))
+        }
+        val batBarRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(5))
+        }
+        dashBatFillGreen = View(this).apply {
+            setBackgroundColor(GREEN)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
+        }
+        dashBatFillRed = View(this).apply {
+            setBackgroundColor(DANGER)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
+        }
+        batBarRow.addView(dashBatFillGreen)
+        batBarRow.addView(dashBatFillRed)
+        batCard.addView(dashBatValue)
+        batCard.addView(dashBatSub)
+        batCard.addView(batBarRow)
+
+        val netCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBackground()
+            setPadding(px(9), px(8), px(9), px(7))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+        netCard.addView(TextView(this).apply {
+            text = "SYSTEM & NET"
+            setTextColor(TEXT_SEC)
+            textSize = 9f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        dashNetValue = TextView(this).apply {
+            text = "ONLINE"
+            setTextColor(GREEN)
+            textSize = 18f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, px(1), 0, px(1))
+        }
+        dashNetSub = TextView(this).apply {
+            text = "A11Y:-- SHIZ:--"
+            setTextColor(TEXT_SEC)
+            textSize = 9f
+            typeface = Typeface.MONOSPACE
+        }
+        dashTasksCount = TextView(this).apply {
+            text = "TASKS: --"
+            setTextColor(ACCENT)
+            textSize = 9f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, px(3), 0, 0)
+        }
+        netCard.addView(dashNetValue)
+        netCard.addView(dashNetSub)
+        netCard.addView(dashTasksCount)
+
+        teleRow.addView(batCard)
+        teleRow.addView(netCard)
+        dashCol.addView(teleRow)
+
+        // 3) Telemetry Row 2: Live RAM + CPU / Storage
+        val hwRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = gap }
+        }
+
+        val ramCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBackground()
+            setPadding(px(9), px(8), px(9), px(7))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = gap
+            }
+        }
+        ramCard.addView(TextView(this).apply {
+            text = "RAM"
+            setTextColor(TEXT_SEC)
+            textSize = 9f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        dashRamValue = TextView(this).apply {
+            text = "--%"
+            setTextColor(GREEN)
+            textSize = 19f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, px(1), 0, px(1))
+        }
+        dashRamSub = TextView(this).apply {
+            text = "-- / -- GB"
+            setTextColor(TEXT_SEC)
+            textSize = 9f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, 0, 0, px(5))
+        }
+        val ramBarRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(5))
+        }
+        dashRamFillGreen = View(this).apply {
+            setBackgroundColor(GREEN)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
+        }
+        dashRamFillRed = View(this).apply {
+            setBackgroundColor(DANGER)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
+        }
+        ramBarRow.addView(dashRamFillGreen)
+        ramBarRow.addView(dashRamFillRed)
+        ramCard.addView(dashRamValue)
+        ramCard.addView(dashRamSub)
+        ramCard.addView(ramBarRow)
+
+        val cpuCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBackground()
+            setPadding(px(9), px(8), px(9), px(7))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        cpuCard.addView(TextView(this).apply {
+            text = "CPU & DISK"
+            setTextColor(TEXT_SEC)
+            textSize = 9f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        dashCpuValue = TextView(this).apply {
+            text = "--%"
+            setTextColor(ACCENT)
+            textSize = 19f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, px(1), 0, px(1))
+        }
+        dashCpuSub = TextView(this).apply {
+            text = "DISK -- GB FREE"
+            setTextColor(TEXT_SEC)
+            textSize = 9f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, 0, 0, px(5))
+        }
+        val cpuBarRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(5))
+        }
+        dashCpuFillGreen = View(this).apply {
+            setBackgroundColor(GREEN)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
+        }
+        dashCpuFillRed = View(this).apply {
+            setBackgroundColor(DANGER)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
+        }
+        cpuBarRow.addView(dashCpuFillGreen)
+        cpuBarRow.addView(dashCpuFillRed)
+        cpuCard.addView(dashCpuValue)
+        cpuCard.addView(dashCpuSub)
+        cpuCard.addView(cpuBarRow)
+
+        hwRow.addView(ramCard)
+        hwRow.addView(cpuCard)
+        dashCol.addView(hwRow)
+
+        // 4) Trading Session Timer Card (Mon 05:30 IST -> Sat 05:30 IST active; Sat/Sun OFF)
+        val tradeCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBackground()
+            setPadding(px(9), px(8), px(9), px(7))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = gap }
+        }
+        val tradeHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        dashTradeState = TextView(this).apply {
+            text = "TRADING · READING"
+            setTextColor(GREEN)
             textSize = 10.5f
             typeface = Typeface.MONOSPACE
-            gravity = Gravity.CENTER
-            setPadding(px(12), px(10), px(12), px(10))
+            setTypeface(typeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        dashTradeCountdown = TextView(this).apply {
+            text = "00:00:00"
+            setTextColor(TEXT_PRI)
+            textSize = 14f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        tradeHead.addView(dashTradeState)
+        tradeHead.addView(dashTradeCountdown)
+
+        dashTradeSub = TextView(this).apply {
+            text = "MON 05:30 → SAT 05:30 IST"
+            setTextColor(TEXT_SEC)
+            textSize = 9f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, px(2), 0, px(5))
+        }
+        val tradeBarRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(5))
+        }
+        dashTradeFillGreen = View(this).apply {
+            setBackgroundColor(GREEN)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
+        }
+        dashTradeFillRed = View(this).apply {
+            setBackgroundColor(DANGER)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
+        }
+        tradeBarRow.addView(dashTradeFillGreen)
+        tradeBarRow.addView(dashTradeFillRed)
+        tradeCard.addView(tradeHead)
+        tradeCard.addView(dashTradeSub)
+        tradeCard.addView(tradeBarRow)
+        dashCol.addView(tradeCard)
+
+        // 5) Lockable Daily Routine Tracker Card (with joint green/red completion bar)
+        val routineCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBackground()
+            setPadding(px(9), px(8), px(9), px(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = gap }
+        }
+        val routineHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = px(4) }
+        }
+        dashRoutineCount = TextView(this).apply {
+            text = "DAILY ROUTINE · 0/${routineItems.size}"
+            setTextColor(ACCENT)
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        dashRoutineLockBtn = makeBtn("UNLOCKED", BG, GREEN) {
+            routineLocked = !routineLocked
+            persistRoutineState()
+            renderRoutineGrid()
+        }
+        routineHead.addView(dashRoutineCount)
+        routineHead.addView(dashRoutineLockBtn)
+
+        val routineBarRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(5)).apply {
+                bottomMargin = px(6)
+            }
+        }
+        dashRoutineFillGreen = View(this).apply {
+            setBackgroundColor(GREEN)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+        dashRoutineFillRed = View(this).apply {
+            setBackgroundColor(DANGER)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 99f)
+        }
+        routineBarRow.addView(dashRoutineFillGreen)
+        routineBarRow.addView(dashRoutineFillRed)
+
+        dashRoutineGrid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        routineCard.addView(routineHead)
+        routineCard.addView(routineBarRow)
+        routineCard.addView(dashRoutineGrid)
+        dashCol.addView(routineCard)
+
+        loadRoutineState()
+        renderRoutineGrid()
+
+        // 6) Bottom Live Voice Telemetry Strip (glanceable last heard + last action)
+        val voiceCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBackground()
+            setPadding(px(9), px(7), px(9), px(7))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
-        homeView.addView(orbResultLine)
+        dashHeardLine = TextView(this).apply {
+            text = "HEARD: (listening)"
+            setTextColor(ACCENT)
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        dashResultLine = TextView(this).apply {
+            text = "AUTO · FASTEST O(1) READY"
+            setTextColor(TEXT_SEC)
+            textSize = 9.5f
+            typeface = Typeface.MONOSPACE
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, px(2), 0, 0)
+        }
+        voiceCard.addView(dashHeardLine)
+        voiceCard.addView(dashResultLine)
+        dashCol.addView(voiceCard)
 
-        // ---- 2. Settings & 2-Step Commands Screen (hidden until Settings tapped) ----
+        // ---- 2. Unified All-in-One Tasks Screen (single flat list, zero category filters, zero mode toggles) ----
         settingsView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(BG)
-            setPadding(px(10), px(34), px(10), px(10))
+            setPadding(px(8), px(34), px(8), px(8))
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -281,18 +769,18 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val btnBack = makeBtn("← ORB", TEXT_PRI, SURFACE) {
+        val btnBack = makeBtn("← DASH", TEXT_PRI, SURFACE) {
             setSettingsVisible(false)
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).apply {
                 marginStart = 0
-                marginEnd = px(6)
+                marginEnd = px(4)
             }
         }
         val title = TextView(this).apply {
-            text = "SETTINGS"
+            text = "ALL TASKS"
             setTextColor(ACCENT)
-            textSize = 14f
+            textSize = 13.5f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -302,7 +790,7 @@ class MainActivity : Activity() {
             CommandRegistry.refreshPreWarmedApps(this)
             reloadCommands()
             FastVoiceService.refreshCommands()
-            resultLine.text = "Refreshed settings & installed apps"
+            resultLine.text = "Synced all multi-step tasks, settings & apps"
         }
         head.addView(btnBack)
         head.addView(title)
@@ -310,67 +798,65 @@ class MainActivity : Activity() {
         head.addView(btnRefresh)
         settingsView.addView(head)
 
+        val statusBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = px(4)
+                bottomMargin = px(3)
+            }
+        }
         summaryLine = TextView(this).apply {
             setTextColor(TEXT_SEC)
-            textSize = 10f
+            textSize = 9.5f
             typeface = Typeface.MONOSPACE
-            setPadding(0, px(4), 0, px(2))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        statusBar.addView(summaryLine)
+
         heardLine = TextView(this).apply {
             setTextColor(ACCENT)
-            setBackgroundColor(Color.parseColor("#0F1722"))
-            textSize = 11f
-            typeface = Typeface.MONOSPACE
-            setPadding(px(8), px(5), px(8), px(5))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = px(4) }
-        }
-        resultLine = TextView(this).apply {
-            text = "Say 'flash on', 'wifi off', 'open camera', 'close maps' or tap any row"
-            setTextColor(TEXT_PRI)
-            setBackgroundColor(SURFACE)
+            setBackgroundColor(ROW_ALT)
             textSize = 10.5f
             typeface = Typeface.MONOSPACE
-            setPadding(px(8), px(5), px(8), px(5))
+            setPadding(px(8), px(4), px(8), px(4))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = px(6) }
+            ).apply { bottomMargin = px(3) }
         }
-        settingsView.addView(summaryLine)
+        resultLine = TextView(this).apply {
+            text = "Say any command or new multi-step phrase to teach Gemini live"
+            setTextColor(TEXT_PRI)
+            setBackgroundColor(SURFACE)
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setPadding(px(8), px(4), px(8), px(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = px(5) }
+        }
+        settingsView.addView(statusBar)
         settingsView.addView(heardLine)
         settingsView.addView(resultLine)
 
-        val tabs = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = px(6) }
-        }
-        tabAll = makeBtn("ALL", BG, ACCENT, weight = 1f) { setTab(FilterTab.ALL) }
-        tabOnOff = makeBtn("ON / OFF", TEXT_PRI, SURFACE, weight = 1f) { setTab(FilterTab.ON_OFF) }
-        tabOpenClose = makeBtn("OPEN / CLOSE", TEXT_PRI, SURFACE, weight = 1.15f) { setTab(FilterTab.OPEN_CLOSE) }
-        tabs.addView(tabAll)
-        tabs.addView(tabOnOff)
-        tabs.addView(tabOpenClose)
-        settingsView.addView(tabs)
-
         val searchBox = EditText(this).apply {
-            hint = "Filter (e.g. wifi, flash, camera, maps)..."
+            hint = "Search all tasks, phrases, apps, toggles..."
             setHintTextColor(TEXT_SEC)
             setTextColor(TEXT_PRI)
             setBackgroundColor(SURFACE)
-            textSize = 12f
+            textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setSingleLine(true)
-            setPadding(px(10), px(8), px(10), px(8))
+            setPadding(px(9), px(7), px(9), px(7))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 px(36)
-            ).apply { bottomMargin = px(6) }
+            ).apply { bottomMargin = px(4) }
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
@@ -432,52 +918,282 @@ class MainActivity : Activity() {
             val loaded = TwoStepCommands.fetchAll(this)
             cachedShizukuReady = TwoStepCommands.isShizukuReady()
             runOnUiThread {
-                allItems = loaded
-                cachedOnOffCount = loaded.count { it.kind == TwoStepKind.ON_OFF }
-                cachedOpenCloseCount = loaded.count { it.kind == TwoStepKind.OPEN_CLOSE }
+                twoStepItems = loaded
+                refreshSavedMultiStepList()
                 updateSummary()
                 if (showingSettings) renderList()
             }
         }
     }
 
-    private fun setTab(tab: FilterTab) {
-        activeTab = tab
-        styleTab(tabAll, tab == FilterTab.ALL)
-        styleTab(tabOnOff, tab == FilterTab.ON_OFF)
-        styleTab(tabOpenClose, tab == FilterTab.OPEN_CLOSE)
-        renderList()
+    private fun updateClockAndTelemetry() {
+        val now = Date()
+        val hhmmss = timeFmt.format(now)
+        val dayStr = dayFmt.format(now)
+        val dateStr = dateFmt.format(now)
+        if (dashTimeView.text != hhmmss) dashTimeView.text = hhmmss
+        if (dashDayView.text != dayStr) dashDayView.text = dayStr
+        if (dashDateView.text != dateStr) dashDateView.text = dateStr
+
+        val batIntent = runCatching { registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) }.getOrNull()
+        if (batIntent != null) {
+            val lvl = batIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = batIntent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+            val pct = if (lvl >= 0) (lvl * 100 / scale).coerceIn(0, 100) else 0
+            val status = batIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+            val tempC = batIntent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f
+            dashBatValue.text = "$pct%"
+            dashBatValue.setTextColor(if (pct >= 25 || charging) GREEN else DANGER)
+            val chgTag = if (charging) "CHARGING" else "BATTERY"
+            dashBatSub.text = "$chgTag · ${"%.1f".format(Locale.US, tempC)}°C"
+            (dashBatFillGreen.layoutParams as LinearLayout.LayoutParams).weight = pct.toFloat().coerceAtLeast(0.5f)
+            (dashBatFillRed.layoutParams as LinearLayout.LayoutParams).weight = (100 - pct).toFloat().coerceAtLeast(0.5f)
+            dashBatFillGreen.requestLayout()
+        }
+
+        val netLabel = readNetworkLabel()
+        dashNetValue.text = netLabel
+        dashNetValue.setTextColor(if (netLabel == "OFFLINE") DANGER else GREEN)
+
+        updateHardwareCards()
+        updateTradingTimerCard()
     }
 
-    private fun styleTab(btn: Button, selected: Boolean) {
-        btn.setBackgroundColor(if (selected) ACCENT else SURFACE)
-        btn.setTextColor(if (selected) BG else TEXT_PRI)
+    private fun updateHardwareCards() {
+        // RAM telemetry
+        runCatching {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return@runCatching
+            val mi = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            val totalGb = mi.totalMem / 1_073_741_824.0
+            val availGb = mi.availMem / 1_073_741_824.0
+            val usedGb = (totalGb - availGb).coerceAtLeast(0.0)
+            val freePct = ((availGb / totalGb.coerceAtLeast(0.1)) * 100.0).toInt().coerceIn(0, 100)
+            val usedPct = (100 - freePct).coerceIn(0, 100)
+            dashRamValue.text = "$usedPct% USED"
+            dashRamValue.setTextColor(if (usedPct <= 80) GREEN else DANGER)
+            dashRamSub.text = "${"%.1f".format(Locale.US, usedGb)} / ${"%.1f".format(Locale.US, totalGb)} GB"
+            (dashRamFillGreen.layoutParams as LinearLayout.LayoutParams).weight = freePct.toFloat().coerceAtLeast(0.5f)
+            (dashRamFillRed.layoutParams as LinearLayout.LayoutParams).weight = usedPct.toFloat().coerceAtLeast(0.5f)
+            dashRamFillGreen.requestLayout()
+        }
+
+        // CPU frequency scale + Storage free
+        val cpuPct = readCpuFreqLoadPct()
+        val freeDiskGb = runCatching {
+            val st = StatFs(Environment.getDataDirectory().path)
+            st.availableBytes / 1_073_741_824.0
+        }.getOrDefault(0.0)
+        val idlePct = (100 - cpuPct).coerceIn(0, 100)
+        dashCpuValue.text = "$cpuPct% CPU"
+        dashCpuValue.setTextColor(if (cpuPct <= 75) ACCENT else DANGER)
+        dashCpuSub.text = "DISK ${"%.1f".format(Locale.US, freeDiskGb)} GB FREE"
+        (dashCpuFillGreen.layoutParams as LinearLayout.LayoutParams).weight = idlePct.toFloat().coerceAtLeast(0.5f)
+        (dashCpuFillRed.layoutParams as LinearLayout.LayoutParams).weight = cpuPct.toFloat().coerceAtLeast(0.5f)
+        dashCpuFillGreen.requestLayout()
+    }
+
+    private fun readCpuFreqLoadPct(): Int {
+        return runCatching {
+            val cores = Runtime.getRuntime().availableProcessors().coerceIn(1, 16)
+            var sumRatio = 0.0
+            var counted = 0
+            for (i in 0 until cores) {
+                val curFile = File("/sys/devices/system/cpu/cpu$i/cpufreq/scaling_cur_freq")
+                val maxFile = File("/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq")
+                if (!curFile.canRead() || !maxFile.canRead()) continue
+                val cur = curFile.readText().trim().toLongOrNull() ?: continue
+                val max = maxFile.readText().trim().toLongOrNull() ?: continue
+                if (max > 0L) {
+                    sumRatio += (cur.toDouble() / max.toDouble()).coerceIn(0.0, 1.0)
+                    counted++
+                }
+            }
+            if (counted > 0) ((sumRatio / counted) * 100.0).toInt().coerceIn(1, 100) else 25
+        }.getOrDefault(25)
+    }
+
+    private fun updateTradingTimerCard() {
+        val cal = Calendar.getInstance(istZone)
+        val dow = cal.get(Calendar.DAY_OF_WEEK) // Sun=1, Mon=2 .. Sat=7
+        val dayFromMon = (dow - Calendar.MONDAY + 7) % 7 // Mon=0 .. Fri=4, Sat=5, Sun=6
+        val secInDay = cal.get(Calendar.HOUR_OF_DAY) * 3600L + cal.get(Calendar.MINUTE) * 60L + cal.get(Calendar.SECOND)
+        val weekSec = dayFromMon * 86400L + secInDay
+
+        val openSec = 5L * 3600L + 30L * 60L                // Mon 05:30 IST
+        val closeSec = 5L * 86400L + 5L * 3600L + 30L * 60L // Sat 05:30 IST
+        val totalWeekSec = 7L * 86400L
+
+        val isActive = weekSec in openSec until closeSec
+        val remainingSec: Long
+        val progressPct: Int
+
+        if (isActive) {
+            remainingSec = closeSec - weekSec
+            val activeTotal = closeSec - openSec // 120h
+            progressPct = (((weekSec - openSec) * 100L) / activeTotal).toInt().coerceIn(1, 99)
+            val hrMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+            val fxDesk = when {
+                hrMin in 330 until 750 -> "TOKYO / ASIA"
+                hrMin in 750 until 1050 -> "LONDON OPEN"
+                hrMin in 1050 until 1320 -> "LONDON + NY PEAK"
+                else -> "NEW YORK"
+            }
+            dashTradeState.text = "ACTIVE · $fxDesk"
+            dashTradeState.setTextColor(GREEN)
+            dashTradeSub.text = "ENDS SAT 05:30 IST · $progressPct% WEEK DONE"
+        } else {
+            remainingSec = if (weekSec >= closeSec) (totalWeekSec - weekSec) + openSec else (openSec - weekSec)
+            val offTotal = totalWeekSec - (closeSec - openSec) // 48h weekend
+            val offElapsed = (offTotal - remainingSec).coerceAtLeast(0L)
+            progressPct = ((offElapsed * 100L) / offTotal.coerceAtLeast(1L)).toInt().coerceIn(1, 99)
+            dashTradeState.text = "WEEKEND OFF · REST"
+            dashTradeState.setTextColor(DANGER)
+            dashTradeSub.text = "RESUMES MON 05:30 IST · NO TRADE/CODE"
+        }
+
+        val d = remainingSec / 86400L
+        val h = (remainingSec % 86400L) / 3600L
+        val m = (remainingSec % 3600L) / 60L
+        val s = remainingSec % 60L
+        dashTradeCountdown.text = if (d > 0L) {
+            "${d}d %02d:%02d:%02d".format(Locale.US, h, m, s)
+        } else {
+            "%02d:%02d:%02d".format(Locale.US, h, m, s)
+        }
+
+        val greenW = if (isActive) (100 - progressPct).toFloat() else progressPct.toFloat()
+        val redW = (100f - greenW)
+        (dashTradeFillGreen.layoutParams as LinearLayout.LayoutParams).weight = greenW.coerceAtLeast(0.5f)
+        (dashTradeFillRed.layoutParams as LinearLayout.LayoutParams).weight = redW.coerceAtLeast(0.5f)
+        dashTradeFillGreen.requestLayout()
+    }
+
+    private fun loadRoutineState() {
+        val prefs = getSharedPreferences("vani_routine_v1", Context.MODE_PRIVATE)
+        val todayKey = dayKeyFmt.format(Date())
+        val savedDay = prefs.getString("day_key", "")
+        routineDone.clear()
+        if (savedDay != todayKey) {
+            routineLocked = false
+            routineItems.forEach { routineDone[it.key] = false }
+            persistRoutineState()
+        } else {
+            routineLocked = prefs.getBoolean("locked", false)
+            routineItems.forEach { routineDone[it.key] = prefs.getBoolean("item_${it.key}", false) }
+        }
+    }
+
+    private fun persistRoutineState() {
+        val prefs = getSharedPreferences("vani_routine_v1", Context.MODE_PRIVATE)
+        prefs.edit().apply {
+            putString("day_key", dayKeyFmt.format(Date()))
+            putBoolean("locked", routineLocked)
+            routineItems.forEach { putBoolean("item_${it.key}", routineDone[it.key] == true) }
+        }.apply()
+    }
+
+    private fun renderRoutineGrid() {
+        dashRoutineGrid.removeAllViews()
+        val gap = px(2).coerceAtLeast(2)
+        val doneCount = routineItems.count { routineDone[it.key] == true }
+        val total = routineItems.size.coerceAtLeast(1)
+        val pct = (doneCount * 100) / total
+
+        dashRoutineCount.text = "DAILY ROUTINE · $doneCount/$total ($pct%)"
+        dashRoutineLockBtn.text = if (routineLocked) "LOCKED" else "UNLOCKED"
+        dashRoutineLockBtn.setBackgroundColor(if (routineLocked) DANGER else GREEN)
+        dashRoutineLockBtn.setTextColor(if (routineLocked) TEXT_PRI else BG)
+
+        (dashRoutineFillGreen.layoutParams as LinearLayout.LayoutParams).weight = pct.toFloat().coerceAtLeast(0.5f)
+        (dashRoutineFillRed.layoutParams as LinearLayout.LayoutParams).weight = (100 - pct).toFloat().coerceAtLeast(0.5f)
+        dashRoutineFillGreen.requestLayout()
+
+        // Render compact 3-column x 2-row grid with 2px uniform spacing
+        var idx = 0
+        while (idx < routineItems.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = gap }
+            }
+            for (c in 0 until 3) {
+                val entry = routineItems.getOrNull(idx + c) ?: continue
+                val isDone = routineDone[entry.key] == true
+                val chip = Button(this).apply {
+                    text = if (isDone) "✓ ${entry.label}" else entry.label
+                    setTextColor(if (isDone) BG else TEXT_PRI)
+                    setBackgroundColor(if (isDone) GREEN else ROW_ALT)
+                    textSize = 9.5f
+                    typeface = Typeface.MONOSPACE
+                    setTypeface(typeface, Typeface.BOLD)
+                    minHeight = 0
+                    minimumHeight = 0
+                    minWidth = 0
+                    minimumWidth = 0
+                    setPadding(px(4), px(6), px(4), px(6))
+                    layoutParams = LinearLayout.LayoutParams(0, px(30), 1f).apply {
+                        if (c < 2) marginEnd = gap
+                    }
+                    setOnClickListener {
+                        if (routineLocked) return@setOnClickListener
+                        routineDone[entry.key] = !isDone
+                        persistRoutineState()
+                        renderRoutineGrid()
+                    }
+                }
+                row.addView(chip)
+            }
+            dashRoutineGrid.addView(row)
+            idx += 3
+        }
+    }
+
+    private fun readNetworkLabel(): String {
+        return runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return "OFFLINE"
+            val net = cm.activeNetwork ?: return "OFFLINE"
+            val caps = cm.getNetworkCapabilities(net) ?: return "OFFLINE"
+            when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WI-FI"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "MOBILE DATA"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) -> "ONLINE"
+                else -> "OFFLINE"
+            }
+        }.getOrDefault("OFFLINE")
     }
 
     private fun updateLiveStatus() {
         val voiceOn = FastVoiceService.isRunning
         val hasErr = FastVoiceService.lastError.isNotBlank()
-        voiceOrb.setOrbState(voiceOn, hasErr)
+        val geminiOn = GeminiLearnerService.isSessionActive() || GeminiLiveVoiceSession.isActive
+        val activeTask = GeminiLearnerService.activeSession?.triggerName.orEmpty()
 
-        val statusTxt = when {
-            hasErr -> "ERROR · ${FastVoiceService.lastError}"
-            voiceOn -> "LISTENING · ${FastVoiceService.engineLabel}"
-            else -> "PAUSED · TAP ORB TO START"
+        val badgeTxt = when {
+            hasErr -> "ERR · ${FastVoiceService.lastError}"
+            !voiceOn -> "VOICE OFF"
+            geminiOn -> if (activeTask.isNotEmpty()) "AUTO · GEMINI ($activeTask)" else "AUTO · GEMINI LIVE"
+            else -> "AUTO · FASTEST O(1)"
         }
-        if (orbStatusLine.text != statusTxt) {
-            orbStatusLine.text = statusTxt
-            orbStatusLine.setTextColor(
+        if (dashEngineBadge.text != badgeTxt) {
+            dashEngineBadge.text = badgeTxt
+            dashEngineBadge.setTextColor(
                 when {
-                    hasErr -> DANGER
-                    voiceOn -> ACCENT
-                    else -> TEXT_SEC
+                    hasErr || !voiceOn -> DANGER
+                    geminiOn -> ACCENT
+                    else -> GREEN
                 }
             )
         }
-        val heardTxt = "\"${FastVoiceService.lastHeard}\""
-        if (orbHeardLine.text != heardTxt) orbHeardLine.text = heardTxt
-        val execTxt = FastVoiceService.lastExecution
-        if (orbResultLine.text != execTxt) orbResultLine.text = execTxt
+
+        val hTxt = "HEARD: ${FastVoiceService.lastHeard}"
+        if (dashHeardLine.text != hTxt) dashHeardLine.text = hTxt
+        val execTxt = if (geminiOn) GeminiLearnerService.lastStatus else FastVoiceService.lastExecution
+        if (dashResultLine.text != execTxt) dashResultLine.text = execTxt
 
         if (showingSettings) {
             val errPart = if (hasErr) " [${FastVoiceService.lastError}]" else ""
@@ -489,77 +1205,114 @@ class MainActivity : Activity() {
 
     private fun updateSummary() {
         updateLiveStatus()
+        updateClockAndTelemetry()
         val voiceOn = FastVoiceService.isRunning
         val a11y = if (MyAccessibilityService.isRunning) "OK" else "OFF"
-        val sec = if (checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED) "OK" else "NO"
         val shizuku = if (cachedShizukuReady) "OK" else "OFF"
+        val total = multiStepTasks.size + twoStepItems.size
+
+        dashNetSub.text = "A11Y:$a11y · SHIZ:$shizuku"
+        dashTasksCount.text = "TASKS:$total (${multiStepTasks.size} MULTI · ${twoStepItems.size} FAST)"
 
         btnVoiceToggle.text = if (voiceOn) "MIC:ON" else "MIC:OFF"
-        btnVoiceToggle.setBackgroundColor(if (voiceOn) ACCENT else DANGER)
+        btnVoiceToggle.setBackgroundColor(if (voiceOn) GREEN else DANGER)
         btnVoiceToggle.setTextColor(if (voiceOn) BG else TEXT_PRI)
 
-        summaryLine.text = "TOTAL:${allItems.size} ($cachedOnOffCount ON/OFF · $cachedOpenCloseCount OPEN/CLOSE) | A11Y:$a11y SEC:$sec SHIZ:$shizuku"
+        summaryLine.text = "ALL:$total (${multiStepTasks.size} MULTI · ${twoStepItems.size} 2-STEP) | A11Y:$a11y SHIZ:$shizuku"
     }
 
     private fun renderList() {
         listContainer.removeAllViews()
-        val filtered = allItems.filter { item ->
-            val tabMatch = when (activeTab) {
-                FilterTab.ALL -> true
-                FilterTab.ON_OFF -> item.kind == TwoStepKind.ON_OFF
-                FilterTab.OPEN_CLOSE -> item.kind == TwoStepKind.OPEN_CLOSE
-            }
-            val qMatch = searchQuery.isEmpty() ||
-                item.name.lowercase(Locale.US).contains(searchQuery) ||
-                item.subtitle.lowercase(Locale.US).contains(searchQuery)
-            tabMatch && qMatch
+        var rowIndex = 0
+
+        val filteredMulti = multiStepTasks.filter { rec ->
+            if (searchQuery.isEmpty()) true
+            else rec.allPhrases().any { it.contains(searchQuery) } ||
+                rec.preWarmedAction.compactLabel().lowercase(Locale.US).contains(searchQuery)
+        }
+        for (rec in filteredMulti) {
+            listContainer.addView(buildMultiStepRow(rec, rowIndex++))
         }
 
-        if (filtered.isEmpty()) {
+        val filteredTwoStep = twoStepItems.filter { item ->
+            searchQuery.isEmpty() ||
+                item.name.lowercase(Locale.US).contains(searchQuery) ||
+                item.subtitle.lowercase(Locale.US).contains(searchQuery) ||
+                item.aliases.any { it.lowercase(Locale.US).contains(searchQuery) }
+        }
+        for (item in filteredTwoStep) {
+            listContainer.addView(buildTwoStepRow(item, rowIndex++))
+        }
+
+        if (rowIndex == 0) {
             listContainer.addView(TextView(this).apply {
-                text = "No matching 2-step commands"
+                text = "No matching tasks — speak any new command to teach Gemini"
                 setTextColor(TEXT_SEC)
                 typeface = Typeface.MONOSPACE
-                textSize = 11.5f
+                textSize = 11f
                 setPadding(px(8), px(16), px(8), px(16))
             })
-            return
-        }
-
-        var lastCategory: TwoStepCategory? = null
-        filtered.forEachIndexed { idx, item ->
-            if (item.category != lastCategory) {
-                lastCategory = item.category
-                listContainer.addView(makeSectionHeader(item.category))
-            }
-            listContainer.addView(buildRow(item, idx))
         }
     }
 
-    private fun makeSectionHeader(cat: TwoStepCategory): TextView {
-        val label = when (cat) {
-            TwoStepCategory.SETTING -> "PHONE SETTINGS (ON / OFF)"
-            TwoStepCategory.PANEL -> "SYSTEM PANELS (OPEN / CLOSE)"
-            TwoStepCategory.APP -> "INSTALLED APPS (OPEN / CLOSE)"
+    private fun buildMultiStepRow(rec: CommandRecord, idx: Int): View {
+        val steps = (rec.preWarmedAction as? ActionSpec.RecordedMacroAction)?.steps.orEmpty()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(if (idx % 2 == 0) BG else ROW_ALT)
+            setPadding(px(8), px(7), px(4), px(7))
         }
-        return TextView(this).apply {
-            text = label
-            setTextColor(ACCENT)
-            setBackgroundColor(SURFACE)
-            textSize = 10.5f
+
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        infoCol.addView(TextView(this).apply {
+            text = "⚡ ${rec.triggerName}  [${steps.size} steps]"
+            setTextColor(GREEN)
+            textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(px(8), px(6), px(8), px(6))
-        }
+        })
+        infoCol.addView(TextView(this).apply {
+            text = steps.joinToString(" → ") { it.summary() }.ifBlank { rec.preWarmedAction.compactLabel() }
+            setTextColor(TEXT_PRI)
+            textSize = 9.5f
+            typeface = Typeface.MONOSPACE
+        })
+        val phrases = rec.allPhrases()
+        infoCol.addView(TextView(this).apply {
+            text = "VOICES(${phrases.size}): ${phrases.joinToString(" · ")}"
+            setTextColor(TEXT_SEC)
+            textSize = 9f
+            typeface = Typeface.MONOSPACE
+        })
+        row.addView(infoCol)
+
+        row.addView(makeBtn("RUN", BG, GREEN) {
+            resultLine.text = "Running multi-step: ${rec.triggerName} ..."
+            CommandRouter.dispatchSavedCommandFast(this, rec, rec.triggerName) { ok, detail, ms ->
+                runOnUiThread {
+                    resultLine.text = "${if (ok) "OK" else "FAIL"} [MULTI ${ms}ms] ${rec.triggerName} -> $detail"
+                }
+            }
+        })
+        row.addView(makeBtn("+VOX", ACCENT, SURFACE) { showManageVoicesDialog(rec) })
+        row.addView(makeBtn("✕", DANGER, SURFACE) {
+            CommandRegistry.deleteCommand(rec.id)
+            FastVoiceService.refreshCommands()
+        })
+        return row
     }
 
-    private fun buildRow(item: TwoStepItem, idx: Int): View {
+    private fun buildTwoStepRow(item: TwoStepItem, idx: Int): View {
         val state = runCatching { item.readState(this) }.getOrNull()
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(if (idx % 2 == 0) BG else ROW_ALT)
-            setPadding(px(8), px(7), px(6), px(7))
+            setPadding(px(8), px(7), px(4), px(7))
         }
 
         val infoCol = LinearLayout(this).apply {
@@ -574,7 +1327,7 @@ class MainActivity : Activity() {
         infoCol.addView(TextView(this).apply {
             text = "${item.name}$stateSuffix"
             setTextColor(if (state == true) ACCENT else TEXT_PRI)
-            textSize = 12f
+            textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
         })
@@ -589,14 +1342,57 @@ class MainActivity : Activity() {
         val posLabel = if (item.kind == TwoStepKind.ON_OFF) "ON" else "OPEN"
         val negLabel = if (item.kind == TwoStepKind.ON_OFF) "OFF" else "CLOSE"
 
-        val posBg = if (state == true) ACCENT else SURFACE
-        val posFg = if (state == true) BG else ACCENT
+        val posBg = if (state == true) GREEN else SURFACE
+        val posFg = if (state == true) BG else GREEN
         val negBg = if (state == false) OFF_BG else SURFACE
-        val negFg = if (state == false) WARN else TEXT_PRI
+        val negFg = if (state == false) DANGER else TEXT_PRI
 
         row.addView(makeBtn(posLabel, posFg, posBg) { runItem(item, true) })
         row.addView(makeBtn(negLabel, negFg, negBg) { runItem(item, false) })
         return row
+    }
+
+    private fun showTeachPromptDialog() {
+        val input = EditText(this).apply {
+            hint = "Voice phrase (e.g. open camera click picture)"
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Teach New Multi-Step Task")
+            .setMessage("Start Gemini Voice Live guide. Gemini executes only what you guide, then saves it to bare-metal O(1) list.")
+            .setView(input)
+            .setPositiveButton("Start Teach") { _, _ ->
+                val phrase = input.text?.toString()?.trim().orEmpty()
+                if (phrase.isNotEmpty()) {
+                    GeminiLearnerService.startManualTeachSession(this, phrase)
+                    moveTaskToBack(true)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showManageVoicesDialog(rec: CommandRecord) {
+        val input = EditText(this).apply {
+            hint = "Add voice phrases (comma separated)"
+            setSingleLine(true)
+        }
+        val existing = rec.allPhrases().joinToString("\n• ", prefix = "• ")
+        AlertDialog.Builder(this)
+            .setTitle("Voice Commands: ${rec.triggerName}")
+            .setMessage("Bound voice phrases (all trigger at O(1) speed):\n$existing\n\nAdd more phrases separated by commas:")
+            .setView(input)
+            .setPositiveButton("Bind Phrases") { _, _ ->
+                val raw = input.text?.toString().orEmpty()
+                val extras = raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                if (extras.isNotEmpty()) {
+                    CommandRegistry.addVoiceAliases(rec.id, extras)
+                    FastVoiceService.refreshCommands()
+                    resultLine.text = "Bound ${extras.size} new voice phrase(s) to '${rec.triggerName}'"
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun runItem(item: TwoStepItem, turnOnOrOpen: Boolean) {
@@ -626,18 +1422,18 @@ class MainActivity : Activity() {
         text = label
         setTextColor(fg)
         setBackgroundColor(bg)
-        textSize = 10.5f
+        textSize = 10f
         typeface = Typeface.MONOSPACE
         setTypeface(typeface, Typeface.BOLD)
         minHeight = 0
         minimumHeight = 0
         minWidth = 0
         minimumWidth = 0
-        setPadding(px(9), px(7), px(9), px(7))
+        setPadding(px(8), px(6), px(8), px(6))
         layoutParams = if (weight > 0f) {
             LinearLayout.LayoutParams(0, px(34), weight).apply { marginEnd = px(4) }
         } else {
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(32)).apply { marginStart = px(5) }
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(30)).apply { marginStart = px(4) }
         }
         setOnClickListener { onClick() }
     }

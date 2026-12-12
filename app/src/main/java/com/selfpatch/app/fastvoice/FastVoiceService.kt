@@ -95,6 +95,21 @@ class FastVoiceService : Service() {
             activeInstance?.reloadIndex()
         }
 
+        fun switchMode(fastest: Boolean) {
+            // Unified AUTO mode: no manual toggle needed; keep helper for internal auto-return
+            CommandRegistry.setFastestMode(true)
+            TeachOverlayController.syncModeBadge()
+            activeInstance?.applyVoiceMode()
+        }
+
+        fun pauseForLiveSession() {
+            activeInstance?.setLiveMicPaused(true)
+        }
+
+        fun resumeFromLiveSession() {
+            activeInstance?.setLiveMicPaused(false)
+        }
+
         fun runForcedBenchmarkNow(customPhrase: String? = null) {
             activeInstance?.benchmark?.trigger(customPhrase)
         }
@@ -136,17 +151,42 @@ class FastVoiceService : Service() {
     private var destroyed = false
     private var benchmark: VoiceBenchmark? = null
     private var cnn: Tier0CnnListener? = null
-    private val registryListener: () -> Unit = { applyEngineMode() }
+    private val registryListener: () -> Unit = {
+        warmPool.execute { reloadIndex() }
+        applyEngineMode()
+    }
 
     @Volatile private var voiceIndex: TwoStepVoiceIndex = TwoStepVoiceIndex(emptyList(), HashMap())
     private var consumedWordCount = 0
+    private var lastConsumedTwoStep: TwoStepVoiceMatch? = null
+    private var lastExecutedTaskPhrase: String = ""
+    private var lastExecutedTaskAtMs: Long = 0L
+    @Volatile private var liveMicPaused = false
     @Volatile private var partialHandled = false
     private var lastFireKey = ""
     private var lastFireAtMs = 0L
     private var lastUiNotifyAtMs = 0L
+    private var pendingPrefixRunnable: Runnable? = null
+    private var unmatchedStableRunnable: Runnable? = null
+    private var lastUnmatchedPartialNorm: String = ""
+    private var guidedStableRunnable: Runnable? = null
+    private var lastGuidedPartialNorm: String = ""
+
+    private val leadingTwoStepVerbs = setOf(
+        "open", "close", "launch", "start", "stop", "exit", "kill",
+        "turn", "switch", "enable", "disable"
+    )
+    private val danglingQueryWords = setOf(
+        "search", "type", "write", "enter", "input", "find", "play", "call",
+        "navigate", "route", "directions", "click", "tap", "press", "select",
+        "to", "for", "from", "and", "aur", "on", "in", "at", "par", "pe", "ko", "se", "me", "mein"
+    )
+    private val queryStartVerbs = setOf(
+        "search", "type", "write", "input", "play", "navigate", "directions", "route", "likho"
+    )
 
     private val restartRunnable = Runnable {
-        if (!destroyed && isRunning && cnn?.isRunning != true) startListeningInternal()
+        if (!destroyed && isRunning && !liveMicPaused && cnn?.isRunning != true) startListeningInternal()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -156,12 +196,17 @@ class FastVoiceService : Service() {
         val firstStart = !isRunning
         warmPool.execute {
             CommandRegistry.init(this)
+            GeminiLearnerService.init(this)
             if (voiceIndex.items.isEmpty()) reloadIndex()
-            mainHandler.post { applyEngineMode() }
+            mainHandler.post {
+                TeachOverlayController.attach(applicationContext)
+                applyVoiceMode()
+            }
             if (firstStart) {
                 val warmed = runCatching { TwoStepCommands.warmShizuku() }.getOrDefault(false)
                 Log.i(TAG, "Persistent Shizuku pre-warm -> $warmed")
             }
+            GeminiLearnerService.preWarmHotStandby(applicationContext)
         }
 
         val notif = buildSilentNotification()
@@ -185,6 +230,7 @@ class FastVoiceService : Service() {
 
         acquireSafeWakeLock()
         ensureBenchmark().register(this)
+        GeminiMultiTaskBench.registerReceiver(this)
         activeInstance = this
         isRunning = true
 
@@ -201,6 +247,13 @@ class FastVoiceService : Service() {
         engineLabel = "stopped"
         if (activeInstance === this) activeInstance = null
         CommandRegistry.removeListener(registryListener)
+        cancelPendingPrefix()
+        cancelUnmatchedFastTrigger()
+        cancelGuidedFastTrigger()
+        GeminiMultiTaskBench.stop()
+        GeminiMultiTaskBench.unregisterReceiver(this)
+        GeminiLearnerService.stopContinuousGeminiMode()
+        TeachOverlayController.detach()
         cnn?.stop()
         cnn = null
         mainHandler.removeCallbacks(restartRunnable)
@@ -243,7 +296,59 @@ class FastVoiceService : Service() {
         val now = SystemClock.elapsedRealtime()
         if (!force && now - lastUiNotifyAtMs < 140L) return
         lastUiNotifyAtMs = now
+        TeachOverlayController.updateStatus(
+            heard = lastHeard,
+            status = lastExecution,
+            isTeach = GeminiLearnerService.isSessionActive()
+        )
         mainHandler.post { runCatching { onUiUpdate?.invoke() } }
+    }
+
+    private fun cancelPendingPrefix() {
+        pendingPrefixRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingPrefixRunnable = null
+    }
+
+    private fun cancelUnmatchedFastTrigger() {
+        unmatchedStableRunnable?.let { mainHandler.removeCallbacks(it) }
+        unmatchedStableRunnable = null
+        lastUnmatchedPartialNorm = ""
+    }
+
+    private fun cancelGuidedFastTrigger() {
+        guidedStableRunnable?.let { mainHandler.removeCallbacks(it) }
+        guidedStableRunnable = null
+        lastGuidedPartialNorm = ""
+    }
+
+    private fun setLiveMicPaused(paused: Boolean) {
+        mainHandler.post {
+            if (destroyed) return@post
+            liveMicPaused = paused
+            if (paused) {
+                cancelPendingPrefix()
+                cancelUnmatchedFastTrigger()
+                cancelGuidedFastTrigger()
+                mainHandler.removeCallbacks(restartRunnable)
+                listeningNow = false
+                consumedWordCount = 0
+                lastConsumedTwoStep = null
+                cnn?.stop()
+                destroyRecognizer()
+                engineLabel = if (GeminiLiveVoiceSession.isActive) "gemini-4-live" else "gemini-teach"
+                Log.i(TAG, "Local mic paused -> Gemini Teach owns audio")
+                notifyUi(force = true)
+            } else {
+                warmPool.execute { reloadIndex() }
+                if (isRunning) {
+                    engineLabel = currentProfile().label
+                    Log.i(TAG, "Gemini Teach yielded mic -> resuming bare-metal local mic")
+                    applyEngineMode()
+                    if (cnn?.isRunning != true) scheduleRestart(120L)
+                    notifyUi(force = true)
+                }
+            }
+        }
     }
 
     /**
@@ -251,8 +356,22 @@ class FastVoiceService : Service() {
      * recorded spell vectors exist (~90-130ms). Otherwise the SpeechRecognizer 2-step engine runs as fallback.
      * Only one engine holds the mic at a time to avoid concurrent-capture silencing.
      */
+    private fun applyVoiceMode() {
+        mainHandler.post {
+            if (destroyed || !isRunning) return@post
+            // Unified AUTO dual mode: bare-metal O(1) runs always; Gemini 4 Live auto-engages ONLY on real unsaved/failed tasks
+            GeminiLearnerService.stopContinuousGeminiMode()
+            liveMicPaused = false
+            warmPool.execute { reloadIndex() }
+            lastExecution = "AUTO · FASTEST O(1) READY"
+            applyEngineMode()
+            if (cnn?.isRunning != true) scheduleRestart(80L)
+            notifyUi(force = true)
+        }
+    }
+
     private fun applyEngineMode() {
-        if (destroyed || !isRunning) return
+        if (destroyed || !isRunning || liveMicPaused) return
         val snapCmds = CommandRegistry.snapshot()
         val withVecs = snapCmds.commands.filter { it.voiceVectors.isNotEmpty() }
         Log.i(
@@ -406,12 +525,15 @@ class FastVoiceService : Service() {
     }
 
     private fun startListeningInternal() {
-        if (destroyed || !isRunning) return
+        if (destroyed || !isRunning || liveMicPaused) return
         ensureRecognizer()
         val r = recognizer ?: return
         val prof = currentProfile()
         consumedWordCount = 0
+        lastConsumedTwoStep = null
         partialHandled = false
+        cancelUnmatchedFastTrigger()
+        cancelGuidedFastTrigger()
 
         runCatching {
             listeningNow = true
@@ -444,83 +566,167 @@ class FastVoiceService : Service() {
             )
             return
         }
+        if (forcedCallback == null && (liveMicPaused || GeminiLearnerService.isSpeaking || GeminiLiveVoiceSession.ownsAudioMic())) return
+
         lastHeard = primary
 
+        if (forcedCallback == null && GeminiLearnerService.isSessionActive()) {
+            notifyUi(force = !isPartial)
+            if (!isPartial) {
+                cancelGuidedFastTrigger()
+                consumedWordCount = 0
+                if (GeminiLearnerService.isRestLongSessionActive()) {
+                    GeminiLearnerService.onContinuousRestUtterance(applicationContext, primary)
+                } else {
+                    GeminiLearnerService.onGuidedSpokenText(applicationContext, primary)
+                }
+            } else {
+                scheduleGuidedFastTrigger(primary)
+            }
+            return
+        }
+
+        // Negative-only rollback ("wrong" / "galat"): undo recent 4s auto-commit OR re-teach last executed task
+        if (!isPartial && forcedCallback == null && TaskIntentFilter.isCorrectionPhrase(primary)) {
+            if (GeminiLearnerService.canRollbackRecentAutoCommit()) {
+                consumedWordCount = 0
+                GeminiLearnerService.rollbackLastOrCurrent(applicationContext)
+                return
+            }
+            if (lastExecutedTaskPhrase.isNotEmpty() &&
+                (SystemClock.elapsedRealtime() - lastExecutedTaskAtMs) < 15_000L
+            ) {
+                val fixTarget = lastExecutedTaskPhrase
+                lastExecutedTaskPhrase = ""
+                consumedWordCount = 0
+                Log.i(TAG, "AUTO-FIX triggered by user correction '$primary' -> '$fixTarget'")
+                GeminiLearnerService.startTeachSessionFromUnmatched(
+                    ctx = applicationContext,
+                    spokenPhrase = fixTarget,
+                    preRecordedSteps = emptyList(),
+                    unmatchedTail = "user said last execution went wrong; wait for guided taps"
+                )
+                return
+            }
+        }
+
         val idx = voiceIndex
+
+        // 1) Fast Path A: Multi-step & custom saved tasks in O(1) RAM HashMap (<0.1ms)
+        for (phrase in candidates) {
+            val words = TwoStepCommands.tokenizeSpoken(phrase)
+            if (words.isEmpty()) continue
+            if (words.size < consumedWordCount) consumedWordCount = 0
+
+            val mHit = TwoStepCommands.matchMultiStepTailO1(idx, words, consumedWordCount) ?: continue
+            cancelPendingPrefix()
+            cancelUnmatchedFastTrigger()
+            val key = "multi:${mHit.record.id}"
+            val now = SystemClock.elapsedRealtime()
+            if (key == lastFireKey && now - lastFireAtMs < DUPLICATE_COOLDOWN_MS) {
+                consumedWordCount = words.size
+                return
+            }
+
+            lastFireKey = key
+            lastFireAtMs = now
+            lastExecutedTaskPhrase = mHit.record.triggerName
+            lastExecutedTaskAtMs = now
+            consumedWordCount = words.size
+            val matchUs = ((SystemClock.elapsedRealtimeNanos() - tEntryNs) / 1000L).coerceAtLeast(1L)
+            val stepCount = (mHit.record.preWarmedAction as? ActionSpec.RecordedMacroAction)?.steps?.size ?: 1
+            lastExecution = "RUN [MULTI ${stepCount}s | match ${matchUs}us] ${mHit.record.triggerName}"
+            execSeq.incrementAndGet()
+            HotPath.noteHit()
+            Log.i(TAG, "O(1) MULTI [${matchUs}us] -> '${mHit.record.triggerName}' via '${mHit.matchedPhrase}'")
+            notifyUi(force = true)
+
+            CommandRouter.dispatchSavedCommandFast(applicationContext, mHit.record, mHit.matchedPhrase) { ok, detail, ms ->
+                val status = if (ok) "OK" else "FAIL"
+                lastExecution = "$status [MULTI ${ms}ms | match ${matchUs}us] ${mHit.record.triggerName} -> $detail"
+                execSeq.incrementAndGet()
+                notifyUi(force = true)
+                if (!ok && !destroyed && isRunning && !GeminiLearnerService.isSessionActive()) {
+                    Log.i(TAG, "Saved multi-step '${mHit.record.triggerName}' failed ($detail) -> auto-routing to Gemini 4 Live")
+                    GeminiLearnerService.startTeachSessionFromUnmatched(
+                        ctx = applicationContext,
+                        spokenPhrase = mHit.record.triggerName,
+                        preRecordedSteps = CommandRouter.lastCompletedMacroSteps,
+                        unmatchedTail = "saved task failed ($detail); finish it fast or ask user to guide & re-save"
+                    )
+                }
+            }
+            forcedCallback?.invoke(
+                ForcedExecMetric(
+                    inputPhrase = primary,
+                    matched = true,
+                    matchedPhrase = mHit.matchedPhrase,
+                    commandName = mHit.record.triggerName,
+                    verb = "MULTI",
+                    matchUs = matchUs,
+                    queueDelayUs = 0L,
+                    execMs = 1L,
+                    totalUs = matchUs,
+                    method = "MULTI-O1",
+                    ok = true,
+                    detail = mHit.record.preWarmedAction.compactLabel(),
+                    cursorAfter = consumedWordCount
+                )
+            )
+            return
+        }
+
+        // 2) Fast Path B: Bare-metal 2-step ON/OFF & OPEN/CLOSE in O(1) RAM HashMap
         for (phrase in candidates) {
             val words = TwoStepCommands.tokenizeSpoken(phrase)
             if (words.isEmpty()) continue
             if (words.size < consumedWordCount) consumedWordCount = 0
 
             val hit = TwoStepCommands.matchTailO1(idx, words, consumedWordCount, isPartial = isPartial) ?: continue
-            val key = "${hit.item.id}:${hit.turnOnOrOpen}"
-            val now = SystemClock.elapsedRealtime()
-            if (key == lastFireKey && now - lastFireAtMs < DUPLICATE_COOLDOWN_MS) {
-                consumedWordCount = words.size
-                forcedCallback?.invoke(
-                    ForcedExecMetric(
-                        primary, true, hit.matchedPhrase, hit.item.name,
-                        if (hit.turnOnOrOpen) "ON/OPEN" else "OFF/CLOSE",
-                        ((SystemClock.elapsedRealtimeNanos() - tEntryNs) / 1000L).coerceAtLeast(1L),
-                        0, 0, 0, "COOLDOWN", false, "skipped by duplicate cooldown", consumedWordCount
-                    )
-                )
+
+            if (isPartial && forcedCallback == null && TwoStepCommands.isMultiStepPrefix(idx, hit.matchedPhrase)) {
+                cancelPendingPrefix()
+                val deferredWordsSize = words.size
+                val r = Runnable {
+                    pendingPrefixRunnable = null
+                    if (!destroyed && isRunning && !GeminiLearnerService.isSessionActive()) {
+                        fireTwoStepHit(hit, primary, deferredWordsSize, tEntryNs, isPartial = false, forcedCallback = null)
+                    }
+                }
+                pendingPrefixRunnable = r
+                mainHandler.postDelayed(r, 750L)
+                HotPath.arm(applicationContext, execPool)
+                notifyUi(force = false)
                 return
             }
 
-            lastFireKey = key
-            lastFireAtMs = now
-            consumedWordCount = words.size
-            val cursorSnapshot = consumedWordCount
-
-            val tMatchDoneNs = SystemClock.elapsedRealtimeNanos()
-            val matchUs = ((tMatchDoneNs - tEntryNs) / 1000L).coerceAtLeast(1L)
-            val verb = if (hit.item.kind == TwoStepKind.ON_OFF) {
-                if (hit.turnOnOrOpen) "ON" else "OFF"
-            } else {
-                if (hit.turnOnOrOpen) "OPEN" else "CLOSE"
-            }
-
-            execPool.execute {
-                val tExecStartNs = SystemClock.elapsedRealtimeNanos()
-                val queueDelayUs = ((tExecStartNs - tMatchDoneNs) / 1000L).coerceAtLeast(0L)
-                val res = TwoStepCommands.execute(applicationContext, hit.item, hit.turnOnOrOpen)
-                val totalUs = ((SystemClock.elapsedRealtimeNanos() - tEntryNs) / 1000L).coerceAtLeast(1L)
-                val status = if (res.ok) "OK" else "FAIL"
-                lastExecution = "$status [${res.method}, ${res.latencyMs}ms | match ${matchUs}us] ${hit.item.name} $verb -> ${res.detail}"
-                Log.i(TAG, "HOT [q=${queueDelayUs}us match=${matchUs}us exec=${res.latencyMs}ms total=${totalUs}us] ${hit.item.name} $verb")
-                execSeq.incrementAndGet()
-                notifyUi()
-                forcedCallback?.invoke(
-                    ForcedExecMetric(
-                        inputPhrase = primary,
-                        matched = true,
-                        matchedPhrase = hit.matchedPhrase,
-                        commandName = hit.item.name,
-                        verb = verb,
-                        matchUs = matchUs,
-                        queueDelayUs = queueDelayUs,
-                        execMs = res.latencyMs,
-                        totalUs = totalUs,
-                        method = res.method,
-                        ok = res.ok,
-                        detail = res.detail,
-                        cursorAfter = cursorSnapshot
-                    )
-                )
-            }
-            HotPath.noteHit()
-            Log.i(TAG, "O(1) MATCH [${matchUs}us] -> ${hit.item.name} $verb (heard='${hit.matchedPhrase}', stream kept live)")
-            notifyUi(force = true)
-            if ((!KEEP_STREAM_LIVE || consumedWordCount >= STREAM_RESET_WORDS) && isPartial && forcedCallback == null && recognizer != null && !destroyed) {
-                // Old v175 fast-path: cancel on first partial hit and re-arm a fresh one-shot session immediately.
-                partialHandled = true
-                listeningNow = false
-                consumedWordCount = 0
-                runCatching { recognizer?.cancel() }
-                scheduleRestart(60L)
-            }
+            cancelPendingPrefix()
+            cancelUnmatchedFastTrigger()
+            fireTwoStepHit(hit, primary, words.size, tEntryNs, isPartial = isPartial, forcedCallback = forcedCallback)
             return
+        }
+
+        // If user keeps talking past a saved multi-step prefix, cancel the deferred 2-step fire so the full phrase resolves cleanly
+        if (isPartial && pendingPrefixRunnable != null) {
+            val wordsNow = TwoStepCommands.tokenizeSpoken(primary)
+            if (wordsNow.size > consumedWordCount + 2) cancelPendingPrefix()
+        }
+
+        // 2.5) Fast Path C: Local <20ms Hot Cache reflex (taps, scroll, nav, volume/media, write/search) before Gemini
+        if (pendingPrefixRunnable == null) {
+            val ctxApp = if (consumedWordCount > 0) {
+                lastConsumedTwoStep?.item?.let { it.pkgName.ifBlank { it.name } }.orEmpty()
+            } else ""
+            for (phrase in candidates) {
+                val words = TwoStepCommands.tokenizeSpoken(phrase)
+                if (words.isEmpty()) continue
+                if (words.size < consumedWordCount) consumedWordCount = 0
+                if (words.size <= consumedWordCount) continue
+                val seg = if (consumedWordCount == 0) phrase else words.drop(consumedWordCount).joinToString(" ")
+                if (tryFireHotDomReflex(seg, primary, words.size, tEntryNs, allowFuzzy = !isPartial, forcedCallback = forcedCallback, contextAppHint = ctxApp)) {
+                    return
+                }
+            }
         }
 
         val missUs = ((SystemClock.elapsedRealtimeNanos() - tEntryNs) / 1000L).coerceAtLeast(1L)
@@ -528,8 +734,418 @@ class FastVoiceService : Service() {
             ForcedExecMetric(primary, false, "", "-", "-", missUs, 0, 0, missUs, "NO_MATCH", false, "no phrase match", consumedWordCount)
         )
         if (forcedCallback == null) Log.i(TAG, "MISS heard='$primary' partial=$isPartial")
+
+        // Unified AUTO handoff: ONLY real phone tasks auto-switch to Gemini 4 Live; ambient chatter is silently ignored.
+        if (forcedCallback == null && pendingPrefixRunnable == null) {
+            if (!isPartial) {
+                cancelUnmatchedFastTrigger()
+                if (dispatchUnmatchedToGemini(primary)) return
+            } else {
+                scheduleUnmatchedFastTrigger(primary)
+            }
+        }
+
         if (isPartial && forcedCallback == null) HotPath.arm(applicationContext, execPool)
         notifyUi(force = false)
+    }
+
+    private fun tryFireHotDomReflex(
+        segment: String,
+        primary: String,
+        wordsSize: Int,
+        tEntryNs: Long,
+        allowFuzzy: Boolean,
+        forcedCallback: ((ForcedExecMetric) -> Unit)?,
+        contextAppHint: String = ""
+    ): Boolean {
+        val action = HotDomReflex.matchAction(segment, allowFuzzy = allowFuzzy, contextAppHint = contextAppHint) ?: return false
+        cancelPendingPrefix()
+        cancelUnmatchedFastTrigger()
+
+        val (key, cooldownMs, cmdLabel, verb, detailTag) = when (action) {
+            is HotDomReflex.ReflexAction.TapDom -> {
+                val el = action.match.element
+                listOf("hotdom:${el.cx}:${el.cy}:${action.match.query}", DUPLICATE_COOLDOWN_MS, el.shortCode, "TAP", el.codeName)
+            }
+            is HotDomReflex.ReflexAction.Scroll ->
+                listOf("hotnav:scroll:${action.swipeDir}", 360L, action.label, "SCROLL", action.swipeDir)
+            is HotDomReflex.ReflexAction.GlobalNav ->
+                listOf("hotnav:global:${action.actionId}", 380L, action.label, "NAV", action.label)
+            is HotDomReflex.ReflexAction.HardwareControl -> {
+                val cd = when (action.op) {
+                    SystemOp.VOLUME_UP, SystemOp.VOLUME_DOWN, SystemOp.BRIGHTNESS_UP, SystemOp.BRIGHTNESS_DOWN -> 260L
+                    SystemOp.MEDIA_NEXT, SystemOp.MEDIA_PREVIOUS -> 450L
+                    else -> 650L
+                }
+                listOf("hotctrl:${action.op.name}:${action.target}:${action.value}", cd, action.label, "CTRL", action.op.name)
+            }
+            is HotDomReflex.ReflexAction.ClipboardOp ->
+                listOf("hotclip:${action.op}", 550L, action.label, "CLIP", action.op)
+            is HotDomReflex.ReflexAction.WriteOrSearch ->
+                listOf("hotwrite:${action.appHint}:${action.text}:${action.isSearch}", DUPLICATE_COOLDOWN_MS, action.label, if (action.isSearch) "SEARCH" else "TYPE", action.text)
+            is HotDomReflex.ReflexAction.TypeText ->
+                listOf("hottype:${action.text}:${action.submit}", DUPLICATE_COOLDOWN_MS, "Type(${action.text.take(18)})", "TYPE", action.text)
+            HotDomReflex.ReflexAction.ClearText ->
+                listOf("hotclear", 500L, "Clear text", "CLEAR", "clear")
+            HotDomReflex.ReflexAction.PressEnter ->
+                listOf("hotenter", 450L, "Enter", "KEY", "enter")
+            HotDomReflex.ReflexAction.Backspace ->
+                listOf("hotbs", 260L, "Backspace", "KEY", "backspace")
+        }.let { FiveTuple(it[0] as String, it[1] as Long, it[2] as String, it[3] as String, it[4] as String) }
+
+        val now = SystemClock.elapsedRealtime()
+        if (key == lastFireKey && now - lastFireAtMs < cooldownMs) {
+            consumedWordCount = wordsSize
+            return true
+        }
+
+        lastFireKey = key
+        lastFireAtMs = now
+        lastExecutedTaskPhrase = primary
+        lastExecutedTaskAtMs = now
+        consumedWordCount = wordsSize
+        val cursorSnapshot = consumedWordCount
+
+        val tMatchDoneNs = SystemClock.elapsedRealtimeNanos()
+        val matchUs = ((tMatchDoneNs - tEntryNs) / 1000L).coerceAtLeast(1L)
+
+        execPool.execute {
+            val tExecStartNs = SystemClock.elapsedRealtimeNanos()
+            val queueDelayUs = ((tExecStartNs - tMatchDoneNs) / 1000L).coerceAtLeast(0L)
+            val (ok, method) = when (action) {
+                is HotDomReflex.ReflexAction.TapDom ->
+                    FastAccessibilityActuator.executeDomElementReflex(action.match.element)
+                is HotDomReflex.ReflexAction.Scroll ->
+                    FastAccessibilityActuator.executeScrollReflex(action.swipeDir, action.label)
+                is HotDomReflex.ReflexAction.GlobalNav ->
+                    FastAccessibilityActuator.executeGlobalNavReflex(action.actionId, action.label)
+                is HotDomReflex.ReflexAction.HardwareControl ->
+                    FastAccessibilityActuator.executeHardwareControlReflex(
+                        applicationContext, action.op, action.target, action.value, action.label
+                    )
+                is HotDomReflex.ReflexAction.ClipboardOp ->
+                    FastAccessibilityActuator.executeClipboardReflex(action.op, action.label)
+                is HotDomReflex.ReflexAction.WriteOrSearch ->
+                    FastAccessibilityActuator.executeWriteOrSearchHotCache(
+                        applicationContext, action.appHint, action.text, action.isSearch, action.submit
+                    )
+                is HotDomReflex.ReflexAction.TypeText ->
+                    FastAccessibilityActuator.executeTypeTextReflex(action.text, action.submit)
+                HotDomReflex.ReflexAction.ClearText ->
+                    FastAccessibilityActuator.executeClearTextReflex()
+                HotDomReflex.ReflexAction.PressEnter ->
+                    FastAccessibilityActuator.executePressEnterReflex()
+                HotDomReflex.ReflexAction.Backspace ->
+                    FastAccessibilityActuator.executeBackspaceReflex()
+            }
+            val execMs = ((SystemClock.elapsedRealtimeNanos() - tExecStartNs) / 1_000_000L).coerceAtLeast(1L)
+            val totalUs = ((SystemClock.elapsedRealtimeNanos() - tEntryNs) / 1000L).coerceAtLeast(1L)
+            val status = if (ok) "OK" else "FAIL"
+            lastExecution = "$status [$method, ${execMs}ms | match ${matchUs}us] $cmdLabel"
+            Log.i(TAG, "HOT-REFLEX [q=${queueDelayUs}us match=${matchUs}us exec=${execMs}ms total=${totalUs}us] $cmdLabel ($method)")
+            execSeq.incrementAndGet()
+            notifyUi(force = true)
+            forcedCallback?.invoke(
+                ForcedExecMetric(
+                    inputPhrase = primary,
+                    matched = true,
+                    matchedPhrase = segment,
+                    commandName = cmdLabel,
+                    verb = verb,
+                    matchUs = matchUs,
+                    queueDelayUs = queueDelayUs,
+                    execMs = execMs,
+                    totalUs = totalUs,
+                    method = method,
+                    ok = ok,
+                    detail = detailTag,
+                    cursorAfter = cursorSnapshot
+                )
+            )
+        }
+        HotPath.noteHit()
+        notifyUi(force = true)
+        return true
+    }
+
+    private data class FiveTuple(
+        val key: String,
+        val cooldownMs: Long,
+        val cmdLabel: String,
+        val verb: String,
+        val detailTag: String
+    )
+
+    private fun scheduleUnmatchedFastTrigger(rawPhrase: String) {
+        val norm = TwoStepCommands.normalizeSpoken(rawPhrase)
+        if (norm.length < 3) return
+        val words = TwoStepCommands.tokenizeSpoken(rawPhrase)
+        if (words.isEmpty()) return
+
+        val isTailAfterTwoStep = consumedWordCount > 0 && words.size > consumedWordCount
+        val isFreshUnmatched = consumedWordCount == 0
+        if (!isTailAfterTwoStep && !isFreshUnmatched) return
+
+        // If partial text hasn't changed, keep the existing countdown running
+        if (norm == lastUnmatchedPartialNorm && unmatchedStableRunnable != null) return
+
+        cancelUnmatchedFastTrigger()
+        lastUnmatchedPartialNorm = norm
+
+        val tailWords = if (isTailAfterTwoStep) words.drop(consumedWordCount) else words
+        val lastWord = tailWords.lastOrNull().orEmpty()
+        val firstTailWord = tailWords.firstOrNull().orEmpty()
+        val isDangling = danglingQueryWords.contains(lastWord)
+        val isQueryPhrase = queryStartVerbs.contains(firstTailWord) ||
+            tailWords.any { it == "search" || it == "type" || it == "write" || it == "navigate" }
+
+        val delayMs = when {
+            isDangling -> 1600L
+            isQueryPhrase -> 850L
+            isTailAfterTwoStep -> 550L
+            words.size >= 2 -> 550L
+            leadingTwoStepVerbs.contains(words[0]) -> 1050L
+            else -> 750L
+        }
+
+        val capturedRaw = rawPhrase
+        val r = Runnable {
+            unmatchedStableRunnable = null
+            if (destroyed || !isRunning || liveMicPaused || pendingPrefixRunnable != null || GeminiLearnerService.isSessionActive()) {
+                return@Runnable
+            }
+            if (dispatchUnmatchedToGemini(capturedRaw)) {
+                partialHandled = true
+                listeningNow = false
+                runCatching { recognizer?.cancel() }
+                if (!liveMicPaused && !GeminiLearnerService.isSessionActive()) {
+                    consumedWordCount = 0
+                    lastConsumedTwoStep = null
+                    scheduleRestart(50L)
+                }
+            }
+        }
+        unmatchedStableRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    private fun scheduleGuidedFastTrigger(rawGuidance: String) {
+        val norm = TwoStepCommands.normalizeSpoken(rawGuidance)
+        if (norm.length < 2) return
+        if (norm == lastGuidedPartialNorm && guidedStableRunnable != null) return
+
+        cancelGuidedFastTrigger()
+        lastGuidedPartialNorm = norm
+
+        val captured = rawGuidance
+        val r = Runnable {
+            guidedStableRunnable = null
+            if (destroyed || !isRunning || liveMicPaused || !GeminiLearnerService.isSessionActive()) {
+                return@Runnable
+            }
+            partialHandled = true
+            listeningNow = false
+            consumedWordCount = 0
+            runCatching { recognizer?.cancel() }
+            if (GeminiLearnerService.isRestLongSessionActive()) {
+                GeminiLearnerService.onContinuousRestUtterance(applicationContext, captured)
+            } else {
+                GeminiLearnerService.onGuidedSpokenText(applicationContext, captured)
+            }
+            if (!liveMicPaused && !GeminiLiveVoiceSession.ownsAudioMic()) {
+                scheduleRestart(50L)
+            }
+        }
+        guidedStableRunnable = r
+        mainHandler.postDelayed(r, 520L)
+    }
+
+    private fun tryFireTemplateHotCache(
+        primary: String,
+        words: List<String>,
+        startIdx: Int,
+        tEntryNs: Long
+    ): Boolean {
+        val hit = TwoStepCommands.matchTemplateO1(voiceIndex, words, startIdx) ?: return false
+        cancelPendingPrefix()
+        cancelUnmatchedFastTrigger()
+        val key = "tpl:${hit.record.id}:${hit.slotValues}"
+        val now = SystemClock.elapsedRealtime()
+        if (key == lastFireKey && now - lastFireAtMs < DUPLICATE_COOLDOWN_MS) {
+            consumedWordCount = words.size
+            return true
+        }
+        lastFireKey = key
+        lastFireAtMs = now
+        lastExecutedTaskPhrase = primary
+        lastExecutedTaskAtMs = now
+        consumedWordCount = words.size
+        val matchUs = ((SystemClock.elapsedRealtimeNanos() - tEntryNs) / 1000L).coerceAtLeast(1L)
+        lastExecution = "RUN [TPL ${hit.materializedSteps.size}s | match ${matchUs}us] ${hit.pattern}"
+        execSeq.incrementAndGet()
+        HotPath.noteHit()
+        Log.i(TAG, "O(1) TEMPLATE [${matchUs}us] -> '${hit.pattern}' slots=${hit.slotValues}")
+        notifyUi(force = true)
+
+        CommandRouter.dispatchTemplateFast(applicationContext, hit, primary) { ok, detail, ms ->
+            val status = if (ok) "OK" else "FAIL"
+            lastExecution = "$status [TPL ${ms}ms | match ${matchUs}us] ${hit.pattern} -> $detail"
+            execSeq.incrementAndGet()
+            notifyUi(force = true)
+            if (!ok && !destroyed && isRunning && !GeminiLearnerService.isSessionActive()) {
+                GeminiLearnerService.startTeachSessionFromUnmatched(
+                    ctx = applicationContext,
+                    spokenPhrase = primary,
+                    preRecordedSteps = CommandRouter.lastCompletedMacroSteps,
+                    unmatchedTail = "template failed ($detail)"
+                )
+            }
+        }
+        return true
+    }
+
+    private fun dispatchUnmatchedToGemini(primary: String): Boolean {
+        val tEntryNs = SystemClock.elapsedRealtimeNanos()
+        val finalWords = TwoStepCommands.tokenizeSpoken(primary)
+        val norm = TwoStepCommands.normalizeSpoken(primary)
+
+        // Option C: Check Parameterized Hot-Cache Templates ($1/$2) first (<0.2ms, 100% offline!)
+        if (finalWords.size >= 2 && tryFireTemplateHotCache(primary, finalWords, 0, tEntryNs)) {
+            return true
+        }
+
+        if (consumedWordCount == 0 && norm.length >= 3) {
+            if (tryFireHotDomReflex(primary, primary, finalWords.size, tEntryNs, allowFuzzy = true, forcedCallback = null, contextAppHint = "")) {
+                return true
+            }
+            if (norm.length < 4 || !TaskIntentFilter.isLikelyTask(applicationContext, primary)) {
+                Log.i(TAG, "NOISE/CHATTER IGNORED (not a phone task): '$primary'")
+                return false
+            }
+            GeminiLearnerService.startTeachSessionFromUnmatched(applicationContext, primary)
+            return true
+        }
+        if (consumedWordCount > 0 && finalWords.size > consumedWordCount) {
+            val tail = finalWords.drop(consumedWordCount).joinToString(" ").trim()
+            val ctxApp = lastConsumedTwoStep?.item?.let { it.pkgName.ifBlank { it.name } }.orEmpty()
+            if (tail.length >= 3 && tryFireHotDomReflex(tail, primary, finalWords.size, tEntryNs, allowFuzzy = true, forcedCallback = null, contextAppHint = ctxApp)) {
+                return true
+            }
+            if (tail.length >= 3 && (TaskIntentFilter.isLikelyTask(applicationContext, primary) || TaskIntentFilter.isLikelyTask(applicationContext, tail))) {
+                val preStep = twoStepMatchToMacroStep(lastConsumedTwoStep)
+                val preList = if (preStep != null) listOf(preStep) else emptyList()
+                GeminiLearnerService.startTeachSessionFromUnmatched(
+                    ctx = applicationContext,
+                    spokenPhrase = primary,
+                    preRecordedSteps = preList,
+                    unmatchedTail = tail
+                )
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun twoStepMatchToMacroStep(match: TwoStepVoiceMatch?): MacroStep? {
+        if (match == null) return null
+        val item = match.item
+        return when (item.category) {
+            TwoStepCategory.APP -> if (match.turnOnOrOpen && item.pkgName.isNotBlank()) {
+                MacroStep.OpenApp(packageName = item.pkgName, appLabel = item.name)
+            } else null
+            TwoStepCategory.SETTING -> when (item.id) {
+                "flash" -> MacroStep.SystemAction(if (match.turnOnOrOpen) SystemOp.TORCH_ON else SystemOp.TORCH_OFF)
+                "wifi" -> MacroStep.SystemAction(if (match.turnOnOrOpen) SystemOp.WIFI_ON else SystemOp.WIFI_OFF)
+                "bluetooth" -> MacroStep.SystemAction(if (match.turnOnOrOpen) SystemOp.BT_ON else SystemOp.BT_OFF)
+                "mute_media" -> MacroStep.SystemAction(SystemOp.VOLUME_MUTE)
+                else -> null
+            }
+            TwoStepCategory.PANEL -> when (item.id) {
+                "panel_notifications" -> if (match.turnOnOrOpen) MacroStep.SystemAction(SystemOp.GLOBAL_NOTIFICATIONS) else null
+                "panel_recents" -> if (match.turnOnOrOpen) MacroStep.SystemAction(SystemOp.GLOBAL_RECENTS) else null
+                else -> null
+            }
+        }
+    }
+
+    private fun fireTwoStepHit(
+        hit: TwoStepVoiceMatch,
+        primary: String,
+        wordsSize: Int,
+        tEntryNs: Long,
+        isPartial: Boolean,
+        forcedCallback: ((ForcedExecMetric) -> Unit)?
+    ) {
+        val key = "${hit.item.id}:${hit.turnOnOrOpen}"
+        val now = SystemClock.elapsedRealtime()
+        if (key == lastFireKey && now - lastFireAtMs < DUPLICATE_COOLDOWN_MS) {
+            consumedWordCount = wordsSize
+            forcedCallback?.invoke(
+                ForcedExecMetric(
+                    primary, true, hit.matchedPhrase, hit.item.name,
+                    if (hit.turnOnOrOpen) "ON/OPEN" else "OFF/CLOSE",
+                    ((SystemClock.elapsedRealtimeNanos() - tEntryNs) / 1000L).coerceAtLeast(1L),
+                    0, 0, 0, "COOLDOWN", false, "skipped by duplicate cooldown", consumedWordCount
+                )
+            )
+            return
+        }
+
+        lastFireKey = key
+        lastFireAtMs = now
+        lastExecutedTaskPhrase = hit.matchedPhrase
+        lastExecutedTaskAtMs = now
+        consumedWordCount = wordsSize
+        lastConsumedTwoStep = hit
+        val cursorSnapshot = consumedWordCount
+
+        val tMatchDoneNs = SystemClock.elapsedRealtimeNanos()
+        val matchUs = ((tMatchDoneNs - tEntryNs) / 1000L).coerceAtLeast(1L)
+        val verb = if (hit.item.kind == TwoStepKind.ON_OFF) {
+            if (hit.turnOnOrOpen) "ON" else "OFF"
+        } else {
+            if (hit.turnOnOrOpen) "OPEN" else "CLOSE"
+        }
+
+        execPool.execute {
+            val tExecStartNs = SystemClock.elapsedRealtimeNanos()
+            val queueDelayUs = ((tExecStartNs - tMatchDoneNs) / 1000L).coerceAtLeast(0L)
+            val res = TwoStepCommands.execute(applicationContext, hit.item, hit.turnOnOrOpen)
+            val totalUs = ((SystemClock.elapsedRealtimeNanos() - tEntryNs) / 1000L).coerceAtLeast(1L)
+            val status = if (res.ok) "OK" else "FAIL"
+            lastExecution = "$status [${res.method}, ${res.latencyMs}ms | match ${matchUs}us] ${hit.item.name} $verb -> ${res.detail}"
+            Log.i(TAG, "HOT [q=${queueDelayUs}us match=${matchUs}us exec=${res.latencyMs}ms total=${totalUs}us] ${hit.item.name} $verb")
+            execSeq.incrementAndGet()
+            notifyUi()
+            forcedCallback?.invoke(
+                ForcedExecMetric(
+                    inputPhrase = primary,
+                    matched = true,
+                    matchedPhrase = hit.matchedPhrase,
+                    commandName = hit.item.name,
+                    verb = verb,
+                    matchUs = matchUs,
+                    queueDelayUs = queueDelayUs,
+                    execMs = res.latencyMs,
+                    totalUs = totalUs,
+                    method = res.method,
+                    ok = res.ok,
+                    detail = res.detail,
+                    cursorAfter = cursorSnapshot
+                )
+            )
+        }
+        HotPath.noteHit()
+        TeachOverlayController.flashFastestTask("${hit.item.name} $verb", "Saved 2-step · ${matchUs}us")
+        Log.i(TAG, "O(1) MATCH [${matchUs}us] -> ${hit.item.name} $verb (heard='${hit.matchedPhrase}', stream kept live)")
+        notifyUi(force = true)
+        if ((!KEEP_STREAM_LIVE || consumedWordCount >= STREAM_RESET_WORDS) && isPartial && forcedCallback == null && recognizer != null && !destroyed) {
+            partialHandled = true
+            listeningNow = false
+            consumedWordCount = 0
+            runCatching { recognizer?.cancel() }
+            scheduleRestart(60L)
+        }
     }
 
     private val recListener = object : RecognitionListener {
@@ -548,6 +1164,7 @@ class FastVoiceService : Service() {
         }
         override fun onRmsChanged(rmsdB: Float) {
             VoiceLevelBus.pushRmsDb(rmsdB)
+            TeachOverlayController.pushAudioLevel(((rmsdB + 2f) / 12f).coerceIn(0f, 1f))
         }
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() {
@@ -562,11 +1179,14 @@ class FastVoiceService : Service() {
 
         override fun onResults(results: Bundle?) {
             listeningNow = false
-            if (partialHandled) return
+            cancelUnmatchedFastTrigger()
+            cancelGuidedFastTrigger()
+            if (partialHandled || liveMicPaused) return
             val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             if (!list.isNullOrEmpty()) handleHypotheses(list, isPartial = false)
             consumedWordCount = 0
-            scheduleRestart(40L)
+            lastConsumedTwoStep = null
+            if (!liveMicPaused) scheduleRestart(40L)
         }
 
         override fun onError(error: Int) {

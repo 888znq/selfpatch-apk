@@ -32,9 +32,17 @@ class VoiceOrbView(context: Context) : View(context) {
         private val ERR_IN = Color.parseColor("#FF9EB0")
         private val ERR_DEEP = Color.parseColor("#6B0F23")
 
+        // Gemini Learning Mode: Electric Cyan + Violet
         private val LIVE_PRI = Color.parseColor("#00F5D4")
-        private val LIVE_IN = Color.parseColor("#A6FFF2")
-        private val LIVE_DEEP = Color.parseColor("#004D46")
+        private val LIVE_IN = Color.parseColor("#B8FFF6")
+        private val LIVE_DEEP = Color.parseColor("#003A52")
+        private val LIVE_ACCENT = Color.parseColor("#B16CFF")
+
+        // Fastest O(1) Mode: Blazing Neon Green + Gold
+        private val FAST_PRI = Color.parseColor("#00FF85")
+        private val FAST_IN = Color.parseColor("#C6FFE3")
+        private val FAST_DEEP = Color.parseColor("#004D28")
+        private val FAST_ACCENT = Color.parseColor("#FFD166")
 
         private val IDLE_PRI = Color.parseColor("#3B475C")
         private val IDLE_IN = Color.parseColor("#5A6880")
@@ -44,7 +52,6 @@ class VoiceOrbView(context: Context) : View(context) {
         private val CORE_STOPS = floatArrayOf(0f, 0.52f, 1f)
         private val AURA_STOPS = floatArrayOf(0f, 0.55f, 1f)
 
-        private val LIVE_ACCENT = Color.parseColor("#B16CFF")
         private val ERR_ACCENT = Color.parseColor("#FFC24D")
 
         private const val TINT_STEPS = 16
@@ -54,6 +61,7 @@ class VoiceOrbView(context: Context) : View(context) {
 
     private var listening = false
     private var hasError = false
+    private var fastestMode = false
     private var breathPhase = 0f
     private var rippleProgress = 0f
     private var lastFrameAtMs = 0L
@@ -118,11 +126,14 @@ class VoiceOrbView(context: Context) : View(context) {
         contentDescription = "Voice Assistant Orb"
     }
 
-    fun setOrbState(isListening: Boolean, isError: Boolean) {
-        if (listening == isListening && hasError == isError) return
+    fun setOrbState(isListening: Boolean, isError: Boolean, isFastestMode: Boolean = fastestMode) {
+        val modeChanged = fastestMode != isFastestMode
+        if (listening == isListening && hasError == isError && !modeChanged) return
         listening = isListening
         hasError = isError
+        fastestMode = isFastestMode
         cachedStateKey = -1
+        if (modeChanged) triggerPulse()
         invalidate()
     }
 
@@ -171,7 +182,7 @@ class VoiceOrbView(context: Context) : View(context) {
     }
 
     private fun ensureCachedShaders() {
-        val stateKey = (if (listening) 1 else 0) or (if (hasError) 2 else 0)
+        val stateKey = (if (listening) 1 else 0) or (if (hasError) 2 else 0) or (if (fastestMode) 4 else 0)
         if (cachedW == width && cachedH == height && cachedStateKey == stateKey) return
 
         cachedW = width
@@ -187,18 +198,21 @@ class VoiceOrbView(context: Context) : View(context) {
 
         val pri = when {
             hasError -> ERR_PRI
-            listening -> LIVE_PRI
-            else -> IDLE_PRI
+            !listening -> IDLE_PRI
+            fastestMode -> FAST_PRI
+            else -> LIVE_PRI
         }
         val inner = when {
             hasError -> ERR_IN
-            listening -> LIVE_IN
-            else -> IDLE_IN
+            !listening -> IDLE_IN
+            fastestMode -> FAST_IN
+            else -> LIVE_IN
         }
         val deep = when {
             hasError -> ERR_DEEP
-            listening -> LIVE_DEEP
-            else -> IDLE_DEEP
+            !listening -> IDLE_DEEP
+            fastestMode -> FAST_DEEP
+            else -> LIVE_DEEP
         }
         activePrimary = pri
 
@@ -208,7 +222,7 @@ class VoiceOrbView(context: Context) : View(context) {
 
         glowPaint.shader = RadialGradient(
             baseCx, baseCy, baseHaloR,
-            intArrayOf(Color.argb(if (listening) 120 else 38, r, g, b), Color.argb(0, r, g, b)),
+            intArrayOf(Color.argb(if (listening) 128 else 38, r, g, b), Color.argb(0, r, g, b)),
             HALO_STOPS,
             Shader.TileMode.CLAMP
         )
@@ -218,10 +232,14 @@ class VoiceOrbView(context: Context) : View(context) {
             CORE_STOPS,
             Shader.TileMode.CLAMP
         )
-        ringPaint.color = Color.argb(if (listening) 140 else 65, r, g, b)
+        ringPaint.color = Color.argb(if (listening) 150 else 65, r, g, b)
         ringPaint.strokeWidth = baseMaxR * 0.016f
 
-        activeAccent = if (hasError) ERR_ACCENT else LIVE_ACCENT
+        activeAccent = when {
+            hasError -> ERR_ACCENT
+            fastestMode -> FAST_ACCENT
+            else -> LIVE_ACCENT
+        }
         auraPaint.shader = RadialGradient(
             baseCx, baseCy, baseMaxR,
             intArrayOf(Color.argb(200, 255, 255, 255), Color.argb(70, 255, 255, 255), Color.argb(0, 255, 255, 255)),

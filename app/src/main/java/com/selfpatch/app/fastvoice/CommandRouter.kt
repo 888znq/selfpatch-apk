@@ -10,6 +10,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import android.view.KeyEvent
 import com.selfpatch.app.MyAccessibilityService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,7 +35,8 @@ object CommandRouter {
 
     private data class MacroJob(
         val triggerName: String,
-        val steps: List<MacroStep>
+        val steps: List<MacroStep>,
+        val onDone: ((Boolean, String, Long) -> Unit)? = null
     )
 
     private val directExecutor = Executors.newSingleThreadExecutor { r ->
@@ -60,6 +62,8 @@ object CommandRouter {
     @Volatile var lastDirectExecMs: Long = 0L
         private set
     @Volatile var lastResultSummary: String = "idle"
+        private set
+    @Volatile var lastCompletedMacroSteps: List<MacroStep> = emptyList()
         private set
 
     init {
@@ -106,7 +110,12 @@ object CommandRouter {
         dispatchActionAsync(appCtx, rec.triggerName, rec.preWarmedAction)
     }
 
-    fun dispatchActionAsync(context: Context, triggerLabel: String, action: ActionSpec) {
+    fun dispatchActionAsync(
+        context: Context,
+        triggerLabel: String,
+        action: ActionSpec,
+        onDone: ((Boolean, String, Long) -> Unit)? = null
+    ) {
         val appCtx = context.applicationContext
         when (action) {
             is ActionSpec.DirectSystemAction -> {
@@ -117,30 +126,94 @@ object CommandRouter {
                     lastDirectExecMs = ms
                     lastResultSummary = "$triggerLabel -> $res (${ms}ms)"
                     Log.i(TAG, "DIRECT [$ms ms] $triggerLabel -> $res")
+                    onDone?.invoke(!res.startsWith("err:"), res, ms)
                 }
             }
             is ActionSpec.RecordedMacroAction -> {
-                val enqueued = macroChannel.trySend(MacroJob(triggerLabel, action.steps)).isSuccess
-                lastResultSummary = if (enqueued) "$triggerLabel -> queued macro (${action.steps.size} steps)" else "macro queue full"
+                val enqueued = macroChannel.trySend(MacroJob(triggerLabel, action.steps, onDone)).isSuccess
+                lastResultSummary = if (enqueued) "$triggerLabel -> macro (${action.steps.size} steps)" else "macro queue full"
+                if (!enqueued) onDone?.invoke(false, "macro queue full", 1L)
             }
         }
     }
 
+    fun dispatchSavedCommandFast(
+        context: Context,
+        record: CommandRecord,
+        matchedPhrase: String,
+        onDone: ((Boolean, String, Long) -> Unit)? = null
+    ) {
+        lastTrigger = record.triggerName
+        lastScore = 1.0f
+        totalDispatches.incrementAndGet()
+        CommandRegistry.recordHitFast(record.id)
+        val stepCount = (record.preWarmedAction as? ActionSpec.RecordedMacroAction)?.steps?.size ?: 1
+        TeachOverlayController.flashFastestTask(record.triggerName, "$stepCount step(s)")
+        Log.i(TAG, "FAST-MULTI '${record.triggerName}' via '$matchedPhrase' -> ${record.preWarmedAction.compactLabel()}")
+        dispatchActionAsync(context.applicationContext, record.triggerName, record.preWarmedAction, onDone)
+    }
+
+    fun dispatchTemplateFast(
+        context: Context,
+        match: OpcodeIrEngine.TemplateMatch,
+        spokenPhrase: String,
+        onDone: ((Boolean, String, Long) -> Unit)? = null
+    ) {
+        lastTrigger = spokenPhrase
+        lastScore = 1.0f
+        totalDispatches.incrementAndGet()
+        CommandRegistry.recordHitFast(match.record.id)
+        val slotInfo = match.slotValues.values.joinToString(", ").take(24)
+        TeachOverlayController.flashFastestTask(match.pattern, "TEMPLATE · $slotInfo")
+        Log.i(TAG, "FAST-TEMPLATE '${match.pattern}' slots=${match.slotValues} -> ${match.materializedSteps.size} steps")
+        dispatchActionAsync(
+            context.applicationContext,
+            spokenPhrase,
+            ActionSpec.RecordedMacroAction(match.materializedSteps),
+            onDone
+        )
+    }
+
     private suspend fun runMacroJob(job: MacroJob) {
+        val t0 = SystemClock.elapsedRealtimeNanos()
         Log.i(TAG, "MACRO START '${job.triggerName}' (${job.steps.size} steps)")
+        val completed = ArrayList<MacroStep>(job.steps.size)
+        lastCompletedMacroSteps = emptyList()
+        var justOpenedTarget: String? = null
         for ((idx, step) in job.steps.withIndex()) {
-            val ok = runCatching { FastAccessibilityActuator.executeStep(step) }.getOrDefault(false)
+            if (justOpenedTarget != null && (step is MacroStep.ClickCoordinates || step is MacroStep.InputText || step is MacroStep.Scroll)) {
+                FastAccessibilityActuator.waitForAppWindow(justOpenedTarget, timeoutMs = 1800L)
+                delay(65L)
+                justOpenedTarget = null
+            }
+            val waitBudget = if (justOpenedTarget != null) 2000L else 600L
+            val ok = runCatching { FastAccessibilityActuator.executeStep(step, waitBudgetMs = waitBudget) }.getOrDefault(false)
             Log.i(TAG, "MACRO [${idx + 1}/${job.steps.size}] ${step.summary()} -> ok=$ok")
             if (!ok) {
-                lastResultSummary = "${job.triggerName} stopped at step ${idx + 1}: ${step.summary()}"
+                lastCompletedMacroSteps = completed.toList()
+                val ms = ((SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L).coerceAtLeast(1L)
+                val msg = "stopped at step ${idx + 1}: ${step.summary()}"
+                lastResultSummary = "${job.triggerName} $msg"
+                TeachOverlayController.flashFailed(job.triggerName, msg)
+                job.onDone?.invoke(false, msg, ms)
                 return
             }
-            if (step !is MacroStep.Delay && idx < job.steps.lastIndex) {
-                delay(220L)
+            completed.add(step)
+            if (step is MacroStep.OpenApp) {
+                justOpenedTarget = step.packageName.ifBlank { step.appLabel }
+            } else {
+                justOpenedTarget = null
+                if (step !is MacroStep.Delay && idx < job.steps.lastIndex) {
+                    delay(25L)
+                }
             }
         }
-        lastResultSummary = "${job.triggerName} macro done (${job.steps.size} steps)"
-        Log.i(TAG, "MACRO DONE '${job.triggerName}'")
+        lastCompletedMacroSteps = completed.toList()
+        val totalMs = ((SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L).coerceAtLeast(1L)
+        val detail = "done (${job.steps.size} steps)"
+        lastResultSummary = "${job.triggerName} $detail [${totalMs}ms]"
+        Log.i(TAG, "MACRO DONE '${job.triggerName}' [${totalMs}ms]")
+        job.onDone?.invoke(true, detail, totalMs)
     }
 
     fun executeDirectSystem(ctx: Context, action: ActionSpec.DirectSystemAction): String {
@@ -158,7 +231,26 @@ object CommandRouter {
                 SystemOp.BRIGHTNESS_SET -> adjustBrightness(ctx, 0, action.value.toIntOrNull() ?: 60)
                 SystemOp.VOLUME_UP -> adjustVolume(ctx, AudioManager.ADJUST_RAISE)
                 SystemOp.VOLUME_DOWN -> adjustVolume(ctx, AudioManager.ADJUST_LOWER)
-                SystemOp.VOLUME_MUTE -> adjustVolume(ctx, AudioManager.ADJUST_TOGGLE_MUTE)
+                SystemOp.VOLUME_SET -> setVolumePercent(ctx, action.value.toIntOrNull() ?: action.target.toIntOrNull() ?: 50)
+                SystemOp.VOLUME_MUTE -> adjustVolume(ctx, AudioManager.ADJUST_MUTE)
+                SystemOp.VOLUME_UNMUTE -> adjustVolume(ctx, AudioManager.ADJUST_UNMUTE)
+                SystemOp.MEDIA_PLAY -> dispatchMediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PLAY, "media_play")
+                SystemOp.MEDIA_PAUSE -> dispatchMediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PAUSE, "media_pause")
+                SystemOp.MEDIA_PLAY_PAUSE -> dispatchMediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, "media_toggle")
+                SystemOp.MEDIA_NEXT -> dispatchMediaKey(ctx, KeyEvent.KEYCODE_MEDIA_NEXT, "media_next")
+                SystemOp.MEDIA_PREVIOUS -> dispatchMediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PREVIOUS, "media_prev")
+                SystemOp.MEDIA_STOP -> dispatchMediaKey(ctx, KeyEvent.KEYCODE_MEDIA_STOP, "media_stop")
+                SystemOp.CLIP_COPY -> FastAccessibilityActuator.executeClipboardReflex("copy").second
+                SystemOp.CLIP_PASTE -> FastAccessibilityActuator.executeClipboardReflex("paste").second
+                SystemOp.CLIP_CUT -> FastAccessibilityActuator.executeClipboardReflex("cut").second
+                SystemOp.CLIP_SELECT_ALL -> FastAccessibilityActuator.executeClipboardReflex("select_all").second
+                SystemOp.CLEAR_TEXT -> FastAccessibilityActuator.executeClearTextReflex().second
+                SystemOp.KEY_ENTER -> FastAccessibilityActuator.executePressEnterReflex().second
+                SystemOp.KEY_DELETE -> FastAccessibilityActuator.executeBackspaceReflex().second
+                SystemOp.OPEN_URL -> openUrlDirect(ctx, action.target.ifBlank { action.value })
+                SystemOp.MAPS_SEARCH -> openMapsRouteOrSearch(ctx, action.target.ifBlank { action.value }, forceRoute = false)
+                SystemOp.MAPS_ROUTE -> openMapsRouteOrSearch(ctx, action.target.ifBlank { action.value }, forceRoute = true)
+                SystemOp.APP_SEARCH -> openAppSearchDirect(ctx, action.target, action.value)
                 SystemOp.LAUNCH_APP -> {
                     val intent = CommandRegistry.resolvePreWarmedIntent(action.target)
                         ?: ctx.packageManager.getLaunchIntentForPackage(action.target)?.apply {
@@ -182,6 +274,13 @@ object CommandRouter {
                 SystemOp.GLOBAL_BACK -> globalA11y(AccessibilityService.GLOBAL_ACTION_BACK, "back")
                 SystemOp.GLOBAL_RECENTS -> globalA11y(AccessibilityService.GLOBAL_ACTION_RECENTS, "recents")
                 SystemOp.GLOBAL_NOTIFICATIONS -> globalA11y(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS, "notifications")
+                SystemOp.GLOBAL_QUICK_SETTINGS -> globalA11y(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS, "quick_settings")
+                SystemOp.GLOBAL_DISMISS_SHADE -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    globalA11y(AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE, "dismiss_shade")
+                } else {
+                    globalA11y(AccessibilityService.GLOBAL_ACTION_BACK, "back")
+                }
+                SystemOp.GLOBAL_POWER_DIALOG -> globalA11y(AccessibilityService.GLOBAL_ACTION_POWER_DIALOG, "power_dialog")
                 SystemOp.GLOBAL_SCREENSHOT -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     globalA11y(AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT, "screenshot")
                 } else "api_too_low"
@@ -215,6 +314,103 @@ object CommandRouter {
         val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return "no_audio_mgr"
         am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
         return "vol_adjusted"
+    }
+
+    private fun setVolumePercent(ctx: Context, pct: Int): String {
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return "no_audio_mgr"
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val clamped = pct.coerceIn(0, 100)
+        val target = ((clamped * max) + 50) / 100
+        am.setStreamVolume(AudioManager.STREAM_MUSIC, target.coerceIn(0, max), 0)
+        return "vol_${clamped}pct"
+    }
+
+    private fun dispatchMediaKey(ctx: Context, keyCode: Int, tag: String): String {
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (am != null) {
+            val now = SystemClock.uptimeMillis()
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+            return tag
+        }
+        return if (ShizukuShell.runFast("input keyevent $keyCode")) tag else "no_audio_mgr"
+    }
+
+    private fun openUrlDirect(ctx: Context, rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return "err:empty_url"
+        val normalized = if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+            trimmed
+        } else {
+            "https://$trimmed"
+        }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalized))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ctx.startActivity(intent)
+        return "url:$normalized"
+    }
+
+    private fun openMapsRouteOrSearch(ctx: Context, rawQuery: String, forceRoute: Boolean): String {
+        val q = rawQuery.trim()
+        if (q.isEmpty()) return "err:empty_maps_query"
+        val toMatch = Regex("^(.+?)\\s+(?:to|se)\\s+(.+)$", RegexOption.IGNORE_CASE).matchEntire(q)
+        val uri = when {
+            toMatch != null -> {
+                val origin = Uri.encode(toMatch.groupValues[1].trim())
+                val dest = Uri.encode(toMatch.groupValues[2].trim())
+                Uri.parse("https://www.google.com/maps/dir/?api=1&origin=$origin&destination=$dest&travelmode=driving")
+            }
+            forceRoute -> {
+                Uri.parse("https://www.google.com/maps/dir/?api=1&destination=${Uri.encode(q)}&travelmode=driving")
+            }
+            else -> {
+                Uri.parse("geo:0,0?q=${Uri.encode(q)}")
+            }
+        }
+        val mapsPkg = "com.google.android.apps.maps"
+        val targeted = Intent(Intent.ACTION_VIEW, uri)
+            .setPackage(mapsPkg)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val started = runCatching { ctx.startActivity(targeted); true }.getOrDefault(false)
+        if (!started) {
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+        return if (toMatch != null || forceRoute) "maps_route:$q" else "maps_search:$q"
+    }
+
+    private fun openAppSearchDirect(ctx: Context, rawApp: String, rawQuery: String): String {
+        val app = rawApp.trim().lowercase()
+        val q = rawQuery.trim()
+        if (q.isEmpty()) return "err:empty_search_query"
+        val enc = Uri.encode(q)
+
+        val (uriStr, preferredPkg) = when {
+            app.contains("maps") || app == "map" -> return openMapsRouteOrSearch(ctx, q, forceRoute = false)
+            app.contains("youtube.music") || app.contains("yt music") || app.contains("youtube music") ->
+                "https://music.youtube.com/search?q=$enc" to "com.google.android.apps.youtube.music"
+            app.contains("youtube") || app == "yt" ->
+                "https://www.youtube.com/results?search_query=$enc" to "com.google.android.youtube"
+            app.contains("play") || app.contains("vending") ->
+                "market://search?q=$enc" to "com.android.vending"
+            app.contains("brave") ->
+                "https://search.brave.com/search?q=$enc" to "com.brave.browser"
+            app.contains("chrome") ->
+                "https://www.google.com/search?q=$enc" to "com.android.chrome"
+            else ->
+                "https://www.google.com/search?q=$enc" to ""
+        }
+
+        val uri = Uri.parse(uriStr)
+        if (preferredPkg.isNotEmpty()) {
+            val targeted = Intent(Intent.ACTION_VIEW, uri)
+                .setPackage(preferredPkg)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { ctx.startActivity(targeted); true }.getOrDefault(false)) {
+                return "search:$preferredPkg:$q"
+            }
+        }
+        ctx.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        return "search:$q"
     }
 
     private fun globalA11y(actionId: Int, label: String): String {

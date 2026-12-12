@@ -27,6 +27,7 @@ object CommandRegistry {
 
     private const val TAG = "HotCache"
     private const val STORAGE_FILE = "fastvoice_registry.json"
+    const val HARDCODED_GEMINI_API_KEY = ""
     const val NEGATIVE_NOISE_KEY = "__negative_noise__"
     const val MAX_VECTORS_PER_COMMAND = 18
     const val MAX_NOISE_VECTORS = 36
@@ -38,7 +39,9 @@ object CommandRegistry {
         val adaptMax: Float = 0.92f,
         val autoAdaptEnabled: Boolean = true,
         val learnerEnabled: Boolean = true,
-        val geminiApiKeyOverride: String = ""
+        val geminiApiKeyOverride: String = "",
+        val autoSaveOnAutoSuccess: Boolean = false,
+        val fastestModeEnabled: Boolean = true
     )
 
     data class HotSnapshot(
@@ -109,7 +112,9 @@ object CommandRegistry {
 
     fun effectiveGeminiKey(): String {
         val override = snapshot().config.geminiApiKeyOverride.trim()
-        return if (override.isNotEmpty()) override else BuildConfig.GEMINI_API_KEY.trim()
+        if (override.isNotEmpty()) return override
+        if (HARDCODED_GEMINI_API_KEY.isNotBlank()) return HARDCODED_GEMINI_API_KEY
+        return BuildConfig.GEMINI_API_KEY.trim()
     }
 
     fun warmHardwareAndApps(ctx: Context) {
@@ -342,25 +347,43 @@ object CommandRegistry {
     fun upsertCommand(
         triggerName: String,
         action: ActionSpec,
-        initialVectors: List<FloatArray> = emptyList()
+        initialVectors: List<FloatArray> = emptyList(),
+        aliases: List<String> = emptyList()
     ): CommandRecord {
-        val cleanTrigger = triggerName.trim().lowercase(Locale.US)
+        val cleanTrigger = OpcodeIrEngine.normalizeTriggerPreservingSlots(triggerName)
+            .ifBlank { triggerName.trim().lowercase(Locale.US) }
+        val cleanAliases = aliases
+            .map { OpcodeIrEngine.normalizeTriggerPreservingSlots(it) }
+            .filter { it.isNotEmpty() && !it.equals(cleanTrigger, ignoreCase = true) }
+            .distinct()
         val normVecs = initialVectors.map { AudioEmbeddingHelper.l2Normalize(it.copyOf()) }
         var result: CommandRecord
         synchronized(writeLock) {
             val cur = snapshotRef.get()
-            val existing = cur.commands.firstOrNull { it.triggerName.equals(cleanTrigger, ignoreCase = true) }
+            val existing = cur.commands.firstOrNull {
+                it.triggerName.equals(cleanTrigger, ignoreCase = true) ||
+                    it.aliases.any { a -> a.equals(cleanTrigger, ignoreCase = true) }
+            }
             val nextList = cur.commands.toMutableList()
             if (existing != null) {
-                val merged = existing.voiceVectors.toMutableList()
+                val mergedVecs = existing.voiceVectors.toMutableList()
                 for (v in normVecs) {
-                    if (merged.size < MAX_VECTORS_PER_COMMAND) merged.add(v)
+                    if (mergedVecs.size < MAX_VECTORS_PER_COMMAND) mergedVecs.add(v)
                     else {
-                        val idx = merged.indices.maxByOrNull { AudioEmbeddingHelper.cosineSimilarity(merged[it], v) } ?: 0
-                        merged[idx] = v
+                        val idx = mergedVecs.indices.maxByOrNull { AudioEmbeddingHelper.cosineSimilarity(mergedVecs[it], v) } ?: 0
+                        mergedVecs[idx] = v
                     }
                 }
-                result = existing.copy(triggerName = cleanTrigger, voiceVectors = merged, preWarmedAction = action, enabled = true)
+                val mergedAliases = (existing.aliases + cleanAliases + if (!existing.triggerName.equals(cleanTrigger, true)) listOf(cleanTrigger) else emptyList())
+                    .map { OpcodeIrEngine.normalizeTriggerPreservingSlots(it) }
+                    .filter { it.isNotEmpty() && !it.equals(existing.triggerName, ignoreCase = true) }
+                    .distinct()
+                result = existing.copy(
+                    voiceVectors = mergedVecs,
+                    preWarmedAction = action,
+                    enabled = true,
+                    aliases = mergedAliases
+                )
                 val pos = nextList.indexOfFirst { it.id == existing.id }
                 nextList[pos] = result
             } else {
@@ -368,7 +391,8 @@ object CommandRegistry {
                     triggerName = cleanTrigger,
                     voiceVectors = normVecs.take(MAX_VECTORS_PER_COMMAND),
                     preWarmedAction = action,
-                    enabled = true
+                    enabled = true,
+                    aliases = cleanAliases
                 )
                 nextList.add(0, result)
             }
@@ -376,9 +400,63 @@ object CommandRegistry {
             snapshotRef.set(nextSnap)
             persistAtomic(nextSnap)
         }
-        Log.i(TAG, "Hot-injected command '${result.triggerName}' (${result.voiceVectors.size} vecs) -> ${result.preWarmedAction.compactLabel()}")
+        Log.i(TAG, "Hot-injected '${result.triggerName}' (${result.allPhrases().size} phrases, ${result.voiceVectors.size} vecs) -> ${result.preWarmedAction.compactLabel()}")
         notifyListeners()
         return result
+    }
+
+    fun addVoiceAliases(commandId: String, phrases: List<String>): CommandRecord? {
+        val cleaned = phrases.map { TwoStepVoiceMatcher.normalizeSpoken(it) }.filter { it.isNotEmpty() }.distinct()
+        if (cleaned.isEmpty()) return null
+        var updatedRec: CommandRecord? = null
+        synchronized(writeLock) {
+            val cur = snapshotRef.get()
+            val updated = cur.commands.map { rec ->
+                if (rec.id != commandId) rec
+                else {
+                    val nextAliases = (rec.aliases + cleaned)
+                        .map { TwoStepVoiceMatcher.normalizeSpoken(it) }
+                        .filter { it.isNotEmpty() && !it.equals(rec.triggerName, ignoreCase = true) }
+                        .distinct()
+                    rec.copy(aliases = nextAliases).also { updatedRec = it }
+                }
+            }
+            if (updatedRec == null) return null
+            val nextSnap = cur.copy(commands = updated)
+            snapshotRef.set(nextSnap)
+            persistAtomic(nextSnap)
+        }
+        Log.i(TAG, "Bound ${cleaned.size} voice alias(es) to '${updatedRec?.triggerName}': $cleaned")
+        notifyListeners()
+        return updatedRec
+    }
+
+    fun removeVoiceAlias(commandId: String, alias: String): CommandRecord? {
+        val target = TwoStepVoiceMatcher.normalizeSpoken(alias)
+        var updatedRec: CommandRecord? = null
+        synchronized(writeLock) {
+            val cur = snapshotRef.get()
+            val updated = cur.commands.map { rec ->
+                if (rec.id != commandId) rec
+                else rec.copy(aliases = rec.aliases.filterNot { it.equals(target, ignoreCase = true) }).also { updatedRec = it }
+            }
+            if (updatedRec == null) return null
+            val nextSnap = cur.copy(commands = updated)
+            snapshotRef.set(nextSnap)
+            persistAtomic(nextSnap)
+        }
+        notifyListeners()
+        return updatedRec
+    }
+
+    fun recordHitFast(commandId: String) {
+        synchronized(writeLock) {
+            val cur = snapshotRef.get()
+            val updated = cur.commands.map {
+                if (it.id == commandId) it.copy(hitCount = it.hitCount + 1L) else it
+            }
+            snapshotRef.set(cur.copy(commands = updated))
+        }
     }
 
     fun clearCommandVectors(commandId: String) {
@@ -413,6 +491,28 @@ object CommandRegistry {
         }
         notifyListeners()
     }
+
+    fun isAutoSaveEnabled(): Boolean = snapshot().config.autoSaveOnAutoSuccess
+
+    fun toggleAutoSave(): Boolean {
+        var nextVal = false
+        updateConfig { cfg ->
+            nextVal = !cfg.autoSaveOnAutoSuccess
+            cfg.copy(autoSaveOnAutoSuccess = nextVal)
+        }
+        Log.i(TAG, "Auto-save on Gemini first-try -> $nextVal")
+        return nextVal
+    }
+
+    fun isFastestMode(): Boolean = snapshot().config.fastestModeEnabled
+
+    fun setFastestMode(enabled: Boolean): Boolean {
+        updateConfig { cfg -> cfg.copy(fastestModeEnabled = enabled) }
+        Log.i(TAG, "Voice mode switched -> ${if (enabled) "FASTEST (O1)" else "GEMINI (DEFAULT)"}")
+        return enabled
+    }
+
+    fun toggleFastestMode(): Boolean = setFastestMode(!isFastestMode())
 
     fun updateConfig(transform: (Config) -> Config) {
         synchronized(writeLock) {
@@ -457,7 +557,9 @@ object CommandRegistry {
                 adaptMax = cObj.optDouble("adaptMax", 0.92).toFloat().coerceIn(0.60f, 0.99f),
                 autoAdaptEnabled = cObj.optBoolean("autoAdaptEnabled", true),
                 learnerEnabled = cObj.optBoolean("learnerEnabled", true),
-                geminiApiKeyOverride = cObj.optString("geminiApiKeyOverride", "")
+                geminiApiKeyOverride = cObj.optString("geminiApiKeyOverride", ""),
+                autoSaveOnAutoSuccess = cObj.optBoolean("autoSaveOnAutoSuccess", false),
+                fastestModeEnabled = true
             )
 
             snapshotRef.set(HotSnapshot(cmds, noise, cfg))
@@ -488,6 +590,8 @@ object CommandRegistry {
                     put("autoAdaptEnabled", snap.config.autoAdaptEnabled)
                     put("learnerEnabled", snap.config.learnerEnabled)
                     put("geminiApiKeyOverride", snap.config.geminiApiKeyOverride)
+                    put("autoSaveOnAutoSuccess", snap.config.autoSaveOnAutoSuccess)
+                    put("fastestModeEnabled", snap.config.fastestModeEnabled)
                 })
             }
             val dest = File(ctx.filesDir, STORAGE_FILE)

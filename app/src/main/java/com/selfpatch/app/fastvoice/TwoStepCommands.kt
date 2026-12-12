@@ -10,6 +10,15 @@ object TwoStepCommands {
     fun buildVoiceIndex(ctx: Context): TwoStepVoiceIndex =
         TwoStepVoiceMatcher.buildVoiceIndex(ctx)
 
+    fun matchTemplateO1(index: TwoStepVoiceIndex, words: List<String>, startIdx: Int): OpcodeIrEngine.TemplateMatch? =
+        TwoStepVoiceMatcher.matchTemplateO1(index, words, startIdx)
+
+    fun matchMultiStepTailO1(index: TwoStepVoiceIndex, words: List<String>, startIdx: Int): MultiStepVoiceMatch? =
+        TwoStepVoiceMatcher.matchMultiStepTailO1(index, words, startIdx)
+
+    fun isMultiStepPrefix(index: TwoStepVoiceIndex, phrase: String): Boolean =
+        TwoStepVoiceMatcher.isMultiStepPrefix(index, phrase)
+
     fun matchTailO1(index: TwoStepVoiceIndex, words: List<String>, startIdx: Int, isPartial: Boolean): TwoStepVoiceMatch? =
         TwoStepVoiceMatcher.matchTailO1(index, words, startIdx, isPartial)
 

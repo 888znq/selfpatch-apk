@@ -42,6 +42,10 @@ object VoiceLevelBus {
         publish(((rmsdB + 2f) / 12f).coerceIn(0f, 1f))
     }
 
+    fun pushNormalizedLevel(raw: Float) {
+        publish(raw.coerceIn(0f, 1f))
+    }
+
     private fun publish(raw: Float) {
         val gated = ((raw - 0.12f) / 0.88f).coerceAtLeast(0f)
         env += (gated - env) * 0.5f
