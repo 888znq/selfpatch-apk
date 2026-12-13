@@ -187,21 +187,27 @@ class FastVoiceService : Service() {
     )
 
     private val restartRunnable = Runnable {
-        if (!destroyed && isRunning && !liveMicPaused && !mediaHold && cnn?.isRunning != true) startListeningInternal()
+        if (!destroyed && isRunning && !liveMicPaused && !mediaHold && cnn?.isRunning != true &&
+            !WakeGate.isRunning && !WakeGate.enrolling
+        ) startListeningInternal()
     }
 
-    // MEDIA-HOLD: while a song plays (play-rule), the SpeechRecognizer is parked. Each recognizer start requests
-    // transient audio focus (pauses the player) and the mic hears lyrics as fake commands.
+    // MEDIA-HOLD: while a song plays (play-rule) every voice engine (recognizer, CNN, Gemini) is off.
+    // Only the on-device "play" spotter (WakeGate, no audio focus) stays on to reopen the mic.
     @Volatile private var mediaHold = false
     private var mediaHoldSinceMs = 0L
     private var mediaSeenActive = false
     private var mediaIdlePolls = 0
+    @Volatile private var playPrefixUntilMs = 0L
+    // Set by a voice stop: a bare "play" then resumes the same song
+    @Volatile private var songPaused = false
+    private val songResumePhrases = setOf("play", "resume", "play song", "play the song", "play music")
+    private val resumeSongRunnable: Runnable = Runnable { resumeSong() }
 
     private val mediaWatchRunnable = object : Runnable {
         override fun run() {
             if (destroyed || !isRunning || !mediaHold) return
-            val am = getSystemService(AudioManager::class.java)
-            val active = am?.isMusicActive == true
+            val active = getSystemService(AudioManager::class.java)?.isMusicActive == true
             val heldMs = SystemClock.elapsedRealtime() - mediaHoldSinceMs
             if (active) {
                 if (!mediaSeenActive) Log.i(TAG, "MEDIA-HOLD music is active after ${heldMs}ms")
@@ -211,16 +217,15 @@ class FastVoiceService : Service() {
                 mediaIdlePolls++
             }
             val release = when {
-                mediaSeenActive && mediaIdlePolls >= 2 -> "music stopped/paused"
                 !mediaSeenActive && heldMs > 20_000L -> "music never started"
-                heldMs > 30L * 60L * 1000L -> "30min safety"
+                mediaSeenActive && heldMs > 15_000L && mediaIdlePolls >= 10 -> "music stopped"
                 else -> null
             }
             if (release != null) {
                 exitMediaHold(release)
                 return
             }
-            mainHandler.postDelayed(this, 1000L)
+            mainHandler.postDelayed(this, 500L)
         }
     }
 
@@ -228,28 +233,129 @@ class FastVoiceService : Service() {
         mainHandler.post {
             if (destroyed || !isRunning) return@post
             mediaHold = true
+            songPaused = false
+            mainHandler.removeCallbacks(resumeSongRunnable)
+            playPrefixUntilMs = 0L
             mediaHoldSinceMs = SystemClock.elapsedRealtime()
             mediaSeenActive = false
             mediaIdlePolls = 0
             cancelPendingPrefix()
             cancelUnmatchedFastTrigger()
             cancelGuidedFastTrigger()
-            mainHandler.removeCallbacks(restartRunnable)
-            listeningNow = false
-            partialHandled = true
             consumedWordCount = 0
+            lastConsumedTwoStep = null
+            partialHandled = true
+            listeningNow = false
+            mainHandler.removeCallbacks(restartRunnable)
+            cnn?.stop()
             destroyRecognizer()
-            Log.i(TAG, "MEDIA-HOLD on ($reason) -> SpeechRecognizer parked (no focus steal, no lyric parsing)")
+            if (GeminiLearnerService.isSessionActive()) {
+                GeminiLearnerService.cancelSession(stopLive = true, speakFeedback = false)
+            }
+            engineLabel = "media-hold"
+            val spotter = SongWordListener.start(applicationContext) { word ->
+                mainHandler.post {
+                    if (!mediaHold) return@post
+                    if (word == "play") {
+                        openPlayWindow()
+                    } else {
+                        releaseMediaGate("$word heard")
+                        stopSongByVoice()
+                    }
+                }
+            }
+            if (!spotter) {
+                lastExecution = "PLAYING - mic off (word model still downloading)"
+                execSeq.incrementAndGet()
+                notifyUi(force = true)
+            }
+            Log.i(TAG, "MEDIA-GATE on ($reason) -> all voice engines off, wordSpotter=$spotter")
             mainHandler.removeCallbacks(mediaWatchRunnable)
             mainHandler.postDelayed(mediaWatchRunnable, 1000L)
         }
     }
 
-    private fun exitMediaHold(why: String) {
+    private fun releaseMediaGate(why: String) {
         mediaHold = false
+        SongWordListener.stop()
         mainHandler.removeCallbacks(mediaWatchRunnable)
         Log.i(TAG, "MEDIA-HOLD off ($why) -> resuming mic")
-        if (!destroyed && isRunning && !liveMicPaused && cnn?.isRunning != true) scheduleRestart(200L)
+    }
+
+    private fun openPlayWindow() {
+        releaseMediaGate("play heard")
+        playPrefixUntilMs = SystemClock.elapsedRealtime() + 8000L
+        lastExecution = "PLAY -> say 'play <song>' or 'stop'"
+        execSeq.incrementAndGet()
+        mainHandler.removeCallbacks(restartRunnable)
+        startListeningInternal()
+        val since = mediaHoldSinceMs
+        mainHandler.postDelayed({
+            if (!destroyed && isRunning && !mediaHold && mediaHoldSinceMs == since) {
+                val am = getSystemService(AudioManager::class.java)
+                if (am != null && !am.isMusicActive) {
+                    val t = SystemClock.uptimeMillis()
+                    am.dispatchMediaKeyEvent(android.view.KeyEvent(t, t, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PLAY, 0))
+                    am.dispatchMediaKeyEvent(android.view.KeyEvent(t, t, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_MEDIA_PLAY, 0))
+                }
+                enterMediaHold("re-sleep")
+            }
+        }, 7000L)
+        notifyUi(force = true)
+    }
+
+    private val songStopPhrases = setOf("stop", "pause", "stop song", "stop the song", "stop music", "band karo")
+
+    private fun pauseSong() {
+        val am = getSystemService(AudioManager::class.java) ?: return
+        val t = SystemClock.uptimeMillis()
+        am.dispatchMediaKeyEvent(android.view.KeyEvent(t, t, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+        am.dispatchMediaKeyEvent(android.view.KeyEvent(t, t, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+    }
+
+    private fun stopSongByVoice() {
+        playPrefixUntilMs = 0L
+        mediaHoldSinceMs = 0L // cancels the pending re-sleep that would resume the song
+        partialHandled = true
+        listeningNow = false
+        runCatching { recognizer?.cancel() }
+        pauseSong()
+        for (d in longArrayOf(500L, 1500L)) {
+            mainHandler.postDelayed({ if (!destroyed && !mediaHold) pauseSong() }, d)
+        }
+        songPaused = true
+        lastExecution = "SONG STOPPED -> say 'play' to resume"
+        execSeq.incrementAndGet()
+        Log.i(TAG, "MEDIA-HOLD voice stop -> normal mode")
+        applyEngineMode()
+        if (cnn?.isRunning != true) scheduleRestart(300L)
+        notifyUi(force = true)
+    }
+
+    private fun resumeSong() {
+        mainHandler.removeCallbacks(resumeSongRunnable)
+        if (destroyed || !isRunning || mediaHold || liveMicPaused || !songPaused) return
+        val am = getSystemService(AudioManager::class.java) ?: return
+        songPaused = false
+        partialHandled = true
+        listeningNow = false
+        runCatching { recognizer?.cancel() }
+        val t = SystemClock.uptimeMillis()
+        am.dispatchMediaKeyEvent(android.view.KeyEvent(t, t, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PLAY, 0))
+        am.dispatchMediaKeyEvent(android.view.KeyEvent(t, t, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_MEDIA_PLAY, 0))
+        lastExecution = "SONG RESUMED"
+        execSeq.incrementAndGet()
+        Log.i(TAG, "MEDIA-HOLD voice play -> resume song")
+        enterMediaHold("voice resume")
+        notifyUi(force = true)
+    }
+
+    private fun exitMediaHold(why: String) {
+        releaseMediaGate(why)
+        if (!destroyed && isRunning && !liveMicPaused) {
+            applyEngineMode()
+            if (cnn?.isRunning != true) scheduleRestart(200L)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -270,6 +376,7 @@ class FastVoiceService : Service() {
                 Log.i(TAG, "Persistent Shizuku pre-warm -> $warmed")
             }
             GeminiLearnerService.preWarmHotStandby(applicationContext)
+            SongWordListener.prepare(applicationContext)
         }
 
         val notif = buildSilentNotification()
@@ -322,6 +429,8 @@ class FastVoiceService : Service() {
         mainHandler.removeCallbacks(restartRunnable)
         mainHandler.removeCallbacks(mediaWatchRunnable)
         mediaHold = false
+        WakeGate.stop()
+        SongWordListener.stop()
         benchmark?.unregister(this)
         destroyRecognizer()
         releaseSafeWakeLock()
@@ -436,7 +545,7 @@ class FastVoiceService : Service() {
     }
 
     private fun applyEngineMode() {
-        if (destroyed || !isRunning || liveMicPaused) return
+        if (destroyed || !isRunning || liveMicPaused || mediaHold) return
         val snapCmds = CommandRegistry.snapshot()
         val withVecs = snapCmds.commands.filter { it.voiceVectors.isNotEmpty() }
         Log.i(
@@ -631,13 +740,57 @@ class FastVoiceService : Service() {
             )
             return
         }
-        if (forcedCallback == null && (liveMicPaused || mediaHold || GeminiLearnerService.isSpeaking || GeminiLiveVoiceSession.ownsAudioMic())) return
-
-        lastHeard = primary
+        if (forcedCallback == null && (liveMicPaused || GeminiLearnerService.isSpeaking || GeminiLiveVoiceSession.ownsAudioMic())) return
+        if (forcedCallback == null && mediaHold) return
+        val enrollNorm = TwoStepCommands.normalizeSpoken(primary)
+        if (forcedCallback == null && !mediaHold && enrollNorm.startsWith("learn") && enrollNorm.contains("play")) {
+            partialHandled = true
+            listeningNow = false
+            cancelPendingPrefix()
+            cancelUnmatchedFastTrigger()
+            runCatching { recognizer?.cancel() }
+            destroyRecognizer()
+            lastHeard = primary
+            lastExecution = "PLAY TRAIN -> say 'play something' 3 times now"
+            execSeq.incrementAndGet()
+            notifyUi(force = true)
+            WakeGate.enroll(applicationContext, 3, true) { ok ->
+                mainHandler.post {
+                    lastExecution = if (ok) "PLAY TRAINED" else "PLAY TRAIN failed"
+                    execSeq.incrementAndGet()
+                    notifyUi(force = true)
+                    scheduleRestart(300L)
+                }
+            }
+            return
+        }
+        val playPending = forcedCallback == null && SystemClock.elapsedRealtime() < playPrefixUntilMs
+        if (playPending) {
+            // While a song is up only "play <song>" or "stop" gets through; normal commands stay off
+            val said = TwoStepCommands.normalizeSpoken(primary)
+            if (said in songStopPhrases || (!isPartial && said.removePrefix("play ") in songStopPhrases)) {
+                cancelUnmatchedFastTrigger()
+                stopSongByVoice()
+                return
+            }
+            if (!said.startsWith("play ")) return
+        }
+        if (forcedCallback == null && songPaused) {
+            // A partial "play" waits briefly so "play <song>" can still arrive
+            mainHandler.removeCallbacks(resumeSongRunnable)
+            if (TwoStepCommands.normalizeSpoken(primary) in songResumePhrases) {
+                lastHeard = primary
+                cancelUnmatchedFastTrigger()
+                if (isPartial) mainHandler.postDelayed(resumeSongRunnable, 900L) else resumeSong()
+                return
+            }
+        }
+        val effective = primary
+        lastHeard = effective
 
         // Hot actions run locally, reasoning goes to Gemini
         if (forcedCallback == null) {
-            dispatchCommand(primary, isPartial)
+            dispatchCommand(effective, isPartial)
             notifyUi(force = !isPartial)
             return
         }

@@ -192,7 +192,7 @@ class AudioEmbeddingHelper(context: Context) {
     /**
      * Computes a fixed 128-dim L2-normalized embedding from a VAD-isolated PCM16 speech burst.
      */
-    fun extractEmbedding(pcm16: ShortArray): FloatArray {
+    fun extractEmbedding(pcm16: ShortArray, useTflite: Boolean = true): FloatArray {
         val t0 = SystemClock.elapsedRealtimeNanos()
 
         // Normalize PCM16 to float [-1, 1] with peak gain normalization for distance invariance
@@ -209,14 +209,15 @@ class AudioEmbeddingHelper(context: Context) {
         }
 
         val speech64 = computeTemporalCepstral64(normAudio)
-        val acoustic64 = runTfliteAcoustic64(normAudio)
+        val useTf = tfliteLoaded && useTflite
+        val acoustic64 = if (useTf) runTfliteAcoustic64(normAudio) else null
 
         val fused = FloatArray(EMBEDDING_DIM)
-        val wSpeech = if (tfliteLoaded) 0.80f else 1.0f
-        val wTflite = if (tfliteLoaded) 0.20f else 0.0f
+        val wSpeech = if (useTf) 0.80f else 1.0f
+        val wTflite = if (useTf) 0.20f else 0.0f
 
         for (i in 0 until 64) fused[i] = speech64[i] * wSpeech
-        if (tfliteLoaded && acoustic64 != null) {
+        if (useTf && acoustic64 != null) {
             for (i in 0 until 64) fused[64 + i] = acoustic64[i] * wTflite
         } else {
             val delta64 = computeTemporalDelta64(normAudio)
@@ -531,8 +532,23 @@ class FastSpeechVad(
     private var inSpeech = false
     private var activeFrames = 0
     private var trailingSilence = 0
+    private var peeked = false
+
+    fun peekPrefix(frames: Int): ShortArray? {
+        if (!inSpeech || peeked || speechBuf.size < frames) return null
+        peeked = true
+        val out = ShortArray(frames * frameSamples)
+        var pos = 0
+        for (i in 0 until frames) {
+            val c = speechBuf[i]
+            System.arraycopy(c, 0, out, pos, c.size)
+            pos += c.size
+        }
+        return out
+    }
 
     fun reset() {
+        peeked = false
         preRoll.clear()
         speechBuf.clear()
         inSpeech = false

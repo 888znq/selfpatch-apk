@@ -11,6 +11,10 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import com.selfpatch.app.MyAccessibilityService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -442,6 +446,13 @@ object CommandRouter {
     private fun playYoutubeInBrave(ctx: Context, rawQuery: String): String {
         val q = rawQuery.trim()
         if (q.isEmpty()) return "err:empty_play_query"
+        // FAST PATH: resolve first video id over HTTP, open the watch page directly (no results page, no tap)
+        val vid = lookupFirstVideoId(q)
+        if (vid != null) {
+            val direct = playDirectWatch(ctx, q, vid)
+            if (direct != null) return direct
+        }
+        Log.i(TAG, "PLAY-RULE direct lookup unavailable -> results-page fallback q='$q'")
         val uri = Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(q)}")
         val braveFg = FastAccessibilityActuator.currentForegroundPackage().equals(BRAVE_PKG, ignoreCase = true)
         val intent = Intent(Intent.ACTION_VIEW, uri)
@@ -452,6 +463,182 @@ object CommandRouter {
         Log.i(TAG, "PLAY-RULE brave=${if (braveFg) "already-open(no relaunch)" else "opened"} q='$q'")
         val (ok, tag) = FastAccessibilityActuator.playFirstYoutubeResultInBrave(q)
         return if (ok) "yt_play_brave:$q" else "err:$tag"
+    }
+
+    private val ytHttp: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(1500, TimeUnit.MILLISECONDS)
+            .readTimeout(2500, TimeUnit.MILLISECONDS)
+            .callTimeout(3000, TimeUnit.MILLISECONDS)
+            .build()
+    }
+    private val YT_VIDEO_ID_RE = Regex("\"videoRenderer\":\\{\"videoId\":\"([A-Za-z0-9_-]{11})\"")
+
+    /** First real video id (shorts/ads use other renderers). Null on any failure so the caller falls back. */
+    private fun lookupFirstVideoId(q: String): String? {
+        val t0 = SystemClock.elapsedRealtime()
+        val id = runCatching {
+            val req = Request.Builder()
+                .url("https://www.youtube.com/results?search_query=${Uri.encode(q)}&hl=en")
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Cookie", "CONSENT=YES+1; SOCS=CAI")
+                .build()
+            ytHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty()
+                YT_VIDEO_ID_RE.find(body)?.groupValues?.get(1)
+            }
+        }.getOrNull()
+        Log.i(TAG, "PLAY-RULE id lookup '$q' -> ${id ?: "none"} in ${SystemClock.elapsedRealtime() - t0}ms")
+        return id
+    }
+
+    /** Opens https://www.youtube.com/watch?v=<id> in Brave. Returns null if Brave could not be started. */
+    private fun playDirectWatch(ctx: Context, q: String, vid: String): String? {
+        val braveFg = FastAccessibilityActuator.currentForegroundPackage().equals(BRAVE_PKG, ignoreCase = true)
+        val audioTrusted = quiesceMusic(ctx)
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$vid"))
+            .setPackage(BRAVE_PKG)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val started = runCatching { ctx.startActivity(intent); true }.getOrDefault(false)
+        if (!started) return null
+        Log.i(TAG, "PLAY-RULE DIRECT watch id=$vid brave=${if (braveFg) "already-open" else "opened"} q='$q'")
+        ensureBravePlaying(ctx, audioTrusted)
+        holdPlayback(ctx)
+        return "yt_play_brave_direct:$q:$vid"
+    }
+
+    private fun quiesceMusic(ctx: Context): Boolean {
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return true
+        if (!am.isMusicActive) return true
+        dispatchMediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PAUSE, "media_pause")
+        val deadline = SystemClock.elapsedRealtime() + 700L
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (!am.isMusicActive) {
+                Log.i(TAG, "PLAY-RULE prior audio quiesced")
+                return true
+            }
+            runCatching { Thread.sleep(40L) }
+        }
+        Log.w(TAG, "PLAY-RULE prior audio still active -> audio check untrusted")
+        return false
+    }
+
+    private fun holdPlayback(ctx: Context) {
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        for (attempt in 1..2) {
+            runCatching { Thread.sleep(600L) }
+            if (am.isMusicActive) return
+            dispatchMediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PLAY, "media_play")
+            Log.i(TAG, "PLAY-RULE resume nudge #$attempt (playback not active)")
+        }
+    }
+
+    private fun waitMusicActive(am: AudioManager?, timeoutMs: Long): Boolean {
+        if (am == null) return false
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (am.isMusicActive) return true
+            runCatching { Thread.sleep(120L) }
+        }
+        return am.isMusicActive
+    }
+
+    /**
+     * Direct navigation has no user gesture, so Chromium autoplays the video MUTED.
+     * Finds the player's "unmute" control and taps it with a real 45ms touch.
+     * Returns true when handled (unmute tapped, or audio is already active); false lets the Play-button check run.
+     */
+    private fun unmuteBraveIfNeeded(am: AudioManager?, svc: MyAccessibilityService, audioTrusted: Boolean): Boolean {
+        fun realTap(x: Float, y: Float): Boolean {
+            val path = Path().apply { moveTo(x, y) }
+            val gd = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, 45L))
+                .build()
+            return runCatching { svc.dispatchGesture(gd, null, null) }.getOrDefault(false)
+        }
+
+        val t0 = SystemClock.elapsedRealtime()
+        var revealed = false
+        var revealCount = 0
+        var lastRevealAt = 0L
+        var lastEls = emptyList<FastAccessibilityActuator.DomElement>()
+        while (SystemClock.elapsedRealtime() - t0 < 12000L) {
+            val elapsed = SystemClock.elapsedRealtime() - t0
+            val snap = FastAccessibilityActuator.scrapeFullDom(maxElements = 140, publishToOverlay = false, buildDump = false)
+            if (snap.activePkg.contains("brave", ignoreCase = true)) {
+                lastEls = snap.elements
+                val top = snap.elements.filter { it.cy < snap.screenH * 0.6f }
+                val unmuteBtn = top.firstOrNull { "${it.text} ${it.contentDesc}".lowercase().contains("unmute") }
+                if (unmuteBtn != null) {
+                    val ok = realTap(unmuteBtn.cx.toFloat(), unmuteBtn.cy.toFloat())
+                    Log.i(TAG, "PLAY-RULE UNMUTE tapped '${unmuteBtn.contentDesc.ifBlank { unmuteBtn.text }}' ok=$ok after ${elapsed}ms")
+                    return true
+                }
+                if (revealed) {
+                    // The reveal tap may have paused the video: resume it.
+                    val playBtn = top.firstOrNull { "${it.text} ${it.contentDesc}".lowercase().contains("play video") }
+                    if (playBtn != null) {
+                        realTap(playBtn.cx.toFloat(), playBtn.cy.toFloat())
+                        Log.i(TAG, "PLAY-RULE UNMUTE resumed paused player")
+                    }
+                }
+            }
+            if (audioTrusted && am?.isMusicActive == true && elapsed > 1500L) {
+                Log.i(TAG, "PLAY-RULE audio already active (not muted)")
+                return true
+            }
+            val webPresent = snap.elements.any { it.cy > snap.screenH * 0.15f && it.cy < snap.screenH * 0.88f }
+            val showCtl = snap.elements.firstOrNull {
+                it.cy < snap.screenH * 0.6f && "${it.text} ${it.contentDesc}".lowercase().contains("show player controls")
+            }
+            if (revealCount == 0 && webPresent && snap.screenW > 0 && elapsed > 1200L && (showCtl != null || elapsed > 3000L)) {
+                revealed = true
+                revealCount++
+                lastRevealAt = elapsed
+                val ok = if (showCtl != null) realTap(showCtl.cx.toFloat(), showCtl.cy.toFloat())
+                else realTap(snap.screenW * 0.5f, snap.screenH * 0.30f)
+                Log.i(TAG, "PLAY-RULE UNMUTE reveal-controls tap ok=$ok after ${elapsed}ms")
+            }
+            if (revealCount > 0 && elapsed - lastRevealAt > 3500L) {
+                Log.i(TAG, "PLAY-RULE UNMUTE prompt not shown after reveal -> assuming audible")
+                return false
+            }
+            runCatching { Thread.sleep(150L) }
+        }
+        Log.w(TAG, "PLAY-RULE UNMUTE no unmute control found; dumping Brave labels")
+        for (el in lastEls.take(40)) {
+            val label = "${el.text} | ${el.contentDesc}".trim()
+            if (label.isNotBlank() && label != "|") {
+                Log.w(TAG, "PLAY-RULE UNMUTE-DUMP #${el.index} ${el.className} c=${el.clickable} y=${el.cy} '${label.take(40)}'")
+            }
+        }
+        return false
+    }
+
+    /** Safety net: unmute the autoplayed video, or if it is paused tap the player's Play button with a real 45ms touch. */
+    private fun ensureBravePlaying(ctx: Context, audioTrusted: Boolean) {
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val svc0 = MyAccessibilityService.instance
+        if (svc0 != null && unmuteBraveIfNeeded(am, svc0, audioTrusted)) return
+        val svc = MyAccessibilityService.instance ?: return
+        val snap = FastAccessibilityActuator.scrapeFullDom(maxElements = 120, publishToOverlay = false, buildDump = false)
+        val btn = snap.elements.firstOrNull {
+            if (!it.packageName.contains("brave", ignoreCase = true) || it.cy > snap.screenH * 0.5f) return@firstOrNull false
+            val blob = "${it.text} ${it.contentDesc}".trim().lowercase()
+            blob.contains("play video") || blob == "play"
+        }
+        if (btn == null) {
+            Log.i(TAG, "PLAY-RULE no Play button found (assuming autoplay)")
+            return
+        }
+        val path = Path().apply { moveTo(btn.cx.toFloat(), btn.cy.toFloat()) }
+        val gd = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 45L))
+            .build()
+        val ok = runCatching { svc.dispatchGesture(gd, null, null) }.getOrDefault(false)
+        Log.i(TAG, "PLAY-RULE tapped Play button ok=$ok playing=${waitMusicActive(am, 1500L)}")
     }
 
     private fun globalA11y(actionId: Int, label: String): String {
