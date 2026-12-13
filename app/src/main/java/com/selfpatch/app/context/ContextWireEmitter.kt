@@ -19,7 +19,7 @@ import com.selfpatch.app.fastvoice.OpcodeIrEngine
 object ContextWireEmitter {
 
     private val lock = Any()
-    private val sb = StringBuilder(2048)
+    private val sb = StringBuilder(4096)
     private val elCursor = UiElement()
     private val telCursor = DeviceTelemetry()
     private val histCursor = HistoryEntry()
@@ -36,7 +36,7 @@ object ContextWireEmitter {
         preSteps: List<MacroStep>,
         gen: Long,
         loopWarning: String = "",
-        maxNodes: Int = OpcodeIrEngine.IR_MAX_NODES
+        maxNodes: Int = 90
     ): EmittedPacket {
         val t0 = SystemClock.elapsedRealtimeNanos()
         val outStr = synchronized(lock) {
@@ -138,28 +138,44 @@ object ContextWireEmitter {
                 sb.append("\nWARN:").append(loopWarning)
             }
 
-            // Layer 1 + Layer 2 fused interactive + virtual OCR elements
+            // Layer 1 pure Hot-Cache DOM nodes (labeled action/editable targets first, zero OCR)
             sb.append("\nD:")
+            val nodeBudget = maxOf(maxNodes, 90)
             val totalEls = fb.elementsLength
             var emitted = 0
-            // Pass 1: Interactive + Virtual OCR nodes first
+            // Pass 1a: Labeled editable & clickable targets (Send, Search, Keypad, Menu icons)
             for (i in 0 until totalEls) {
-                if (emitted >= maxNodes) break
+                if (emitted >= nodeBudget) break
                 val el = fb.elements(elCursor, i) ?: continue
                 val f = el.flags
-                val isOcr = (f and UiFlags.OCR_VIRTUAL) != 0
-                val interactive = isOcr || (f and (UiFlags.EDITABLE or UiFlags.CLICKABLE or UiFlags.SCROLLABLE)) != 0
-                if (!interactive) continue
+                val primaryAct = (f and (UiFlags.EDITABLE or UiFlags.CLICKABLE)) != 0
+                if (!primaryAct) continue
+                if (el.text.isEmpty() && el.desc.isEmpty() && el.shortId.isEmpty()) continue
                 appendElement(sb, el, emitted > 0)
                 emitted++
             }
-            // Pass 2: Remaining informative text nodes if budget allows
-            if (emitted < maxNodes) {
+            // Pass 1b: Remaining scrollable / unlabeled interactive nodes
+            if (emitted < nodeBudget) {
                 for (i in 0 until totalEls) {
-                    if (emitted >= maxNodes) break
+                    if (emitted >= nodeBudget) break
                     val el = fb.elements(elCursor, i) ?: continue
                     val f = el.flags
-                    val interactive = (f and (UiFlags.OCR_VIRTUAL or UiFlags.EDITABLE or UiFlags.CLICKABLE or UiFlags.SCROLLABLE)) != 0
+                    val primaryAct = (f and (UiFlags.EDITABLE or UiFlags.CLICKABLE)) != 0
+                    val already = primaryAct && (el.text.isNotEmpty() || el.desc.isNotEmpty() || el.shortId.isNotEmpty())
+                    if (already) continue
+                    val interactive = (f and (UiFlags.EDITABLE or UiFlags.CLICKABLE or UiFlags.SCROLLABLE)) != 0
+                    if (!interactive) continue
+                    appendElement(sb, el, emitted > 0)
+                    emitted++
+                }
+            }
+            // Pass 2: Remaining informative text nodes if budget allows
+            if (emitted < nodeBudget) {
+                for (i in 0 until totalEls) {
+                    if (emitted >= nodeBudget) break
+                    val el = fb.elements(elCursor, i) ?: continue
+                    val f = el.flags
+                    val interactive = (f and (UiFlags.EDITABLE or UiFlags.CLICKABLE or UiFlags.SCROLLABLE)) != 0
                     if (interactive) continue
                     if (el.text.isEmpty() && el.desc.isEmpty()) continue
                     appendElement(sb, el, emitted > 0)

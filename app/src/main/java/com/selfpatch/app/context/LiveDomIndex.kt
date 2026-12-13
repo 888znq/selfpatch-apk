@@ -11,6 +11,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.selfpatch.app.MyAccessibilityService
 import com.selfpatch.app.context.fb.UiFlags
 import com.selfpatch.app.fastvoice.FastAccessibilityActuator
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -112,6 +113,8 @@ object LiveDomIndex {
 
     private val snapshotRef = AtomicReference<RichDomSnapshot?>(null)
     private val activeFusedRef = AtomicReference<List<RichDomNode>>(emptyList())
+    // Per-package dynamic Hot-Cache DOM map: every opened app's clickable tree stays pre-indexed in RAM.
+    private val pkgHotCache = ConcurrentHashMap<String, RichDomSnapshot>()
     private val scrapeScheduled = AtomicBoolean(false)
     @Volatile private var lastScheduleMs = 0L
 
@@ -123,6 +126,11 @@ object LiveDomIndex {
         snapshotRef.set(null)
         activeFusedRef.set(emptyList())
     }
+
+    fun getPackageHotSnapshot(pkg: String): RichDomSnapshot? =
+        if (pkg.isBlank()) null else pkgHotCache[pkg]
+
+    fun cachedPackageCount(): Int = pkgHotCache.size
 
     fun onAccessibilityEvent(svc: AccessibilityService, event: AccessibilityEvent?) {
         if (event == null) return
@@ -144,7 +152,7 @@ object LiveDomIndex {
         lastScheduleMs = now
         worker.execute {
             try {
-                val snap = scrapeNow(svc, maxElements = 80)
+                val snap = scrapeNow(svc, maxElements = 110)
                 DeviceTelemetryStore.updateFromDom(snap)
             } finally {
                 scrapeScheduled.set(false)
@@ -152,7 +160,7 @@ object LiveDomIndex {
         }
     }
 
-    fun getHotSnapshot(maxAgeMs: Long = 650L, maxElements: Int = 80, forceFresh: Boolean = false): RichDomSnapshot {
+    fun getHotSnapshot(maxAgeMs: Long = 650L, maxElements: Int = 110, forceFresh: Boolean = false): RichDomSnapshot {
         val svc = MyAccessibilityService.instance
         val cached = snapshotRef.get()
         if (!forceFresh && cached != null) {
@@ -190,7 +198,7 @@ object LiveDomIndex {
         return snapshotRef.get()?.nodes?.firstOrNull { it.id == domId }
     }
 
-    fun scrapeNow(svc: AccessibilityService, maxElements: Int = 80): RichDomSnapshot {
+    fun scrapeNow(svc: AccessibilityService, maxElements: Int = 110): RichDomSnapshot {
         val t0 = SystemClock.elapsedRealtimeNanos()
         val dm = svc.resources.displayMetrics
         val screenW = dm.widthPixels.coerceAtLeast(1)
@@ -268,12 +276,11 @@ object LiveDomIndex {
             activePkg.contains("firefox", ignoreCase = true) ||
             activePkg.contains("webview", ignoreCase = true)
 
-        val collected = ArrayList<RichDomNode>(96)
-        val seenRectKey = HashMap<Long, Int>(192)
+        val collected = ArrayList<RichDomNode>(160)
+        val seenRectKey = HashMap<Long, Int>(256)
         val rect = Rect()
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>(256)
-        val maxVisited = if (maxElements <= 60) 320 else 900
-        val earlyNodeCap = maxElements * 2
+        val maxVisited = 1800
         var visited = 0
         var nextTentativeId = 1
 
@@ -286,7 +293,6 @@ object LiveDomIndex {
             rootNode.getBoundsInScreen(curWinRect)
 
             while (queue.isNotEmpty() && visited < maxVisited) {
-                if (collected.size >= earlyNodeCap && visited >= 140) break
                 val (n, parentId) = queue.removeFirst()
                 visited++
 
@@ -470,11 +476,15 @@ object LiveDomIndex {
 
         val topRaw = collected
             .sortedWith(
-                compareByDescending<RichDomNode> { it.isEditable || it.isClickable || it.fullViewId.isNotEmpty() }
+                compareByDescending<RichDomNode> {
+                    it.isEditable || ((it.isClickable || it.fullViewId.isNotEmpty()) &&
+                        (it.text.isNotEmpty() || it.desc.isNotEmpty() || it.fullViewId.isNotEmpty()))
+                }
+                    .thenByDescending { it.isClickable || it.isScrollable }
                     .thenBy { it.top / 24 }
                     .thenBy { it.left }
             )
-            .take(maxElements.coerceIn(32, 220))
+            .take(maxElements.coerceIn(64, 220))
 
         val idRemap = HashMap<Int, Int>(topRaw.size * 2)
         for (i in topRaw.indices) {
@@ -505,6 +515,9 @@ object LiveDomIndex {
             selEnd = selEnd
         )
         snapshotRef.set(snap)
+        if (activePkg.isNotBlank() && activePkg != "offline" && activePkg != SELF_PKG && activePkg != SYSTEMUI_PKG && ranked.isNotEmpty()) {
+            pkgHotCache[activePkg] = snap
+        }
         return snap
     }
 

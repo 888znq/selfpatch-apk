@@ -562,10 +562,9 @@ object CommandRegistry {
                 fastestModeEnabled = true
             )
 
-            val wiped = HotSnapshot(emptyList(), emptyList(), cfg)
-            snapshotRef.set(wiped)
-            persistAtomic(wiped)
-            Log.i(TAG, "NO-SAVE: wiped ${cmds.size} saved commands, ${noise.size} noise vecs")
+            val loaded = HotSnapshot(cmds, noise, cfg)
+            snapshotRef.set(loaded)
+            Log.i(TAG, "Loaded ${cmds.size} saved commands, ${noise.size} noise vecs from disk")
         }.onFailure { err ->
             Log.e(TAG, "Failed reading registry, using defaults: ${err.message}")
             snapshotRef.set(HotSnapshot(emptyList(), emptyList(), Config()))

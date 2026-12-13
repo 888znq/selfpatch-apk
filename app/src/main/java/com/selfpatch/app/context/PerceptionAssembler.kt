@@ -52,12 +52,12 @@ object PerceptionAssembler {
         intent: IntentContextBus.IntentInputSnapshot,
         turnGen: Long,
         forceFreshDom: Boolean = false,
-        maxDomElements: Int = 55,
-        allowOcr: Boolean = true
+        maxDomElements: Int = 95,
+        @Suppress("UNUSED_PARAMETER") allowOcr: Boolean = false
     ): PackedResult = coroutineScope {
         val frameId = frameSeq.incrementAndGet()
 
-        // 1) Scatter: Layer 1 DOM + Layer 3 Telemetry + Layer 4 History concurrently
+        // 1) Scatter: Layer 1 Hot-Cache DOM + Layer 3 Telemetry + Layer 4 History (0ms OCR/screenshot)
         val domT0 = SystemClock.elapsedRealtimeNanos()
         val dom = LiveDomIndex.getHotSnapshot(maxAgeMs = 650L, maxElements = maxDomElements, forceFresh = forceFreshDom)
         val domUs = ((SystemClock.elapsedRealtimeNanos() - domT0) / 1000L).toInt().coerceAtLeast(1)
@@ -66,42 +66,16 @@ object PerceptionAssembler {
         val tel = DeviceTelemetryStore.snapshot(ctx)
         val telUs = tel.readUs
 
-        val lastFailed = ActionHistoryRing.lastActionFailedOrNoDelta(turnGen)
         val loopWarn = ActionHistoryRing.detectLoopWarning(turnGen, dom.domHash64, dom.activePkg)
 
-        // 2) Adaptive Layer 2: On-device HardwareFrameGrabber + ML Kit OCR ONLY when needed (combined 220ms ceiling)
-        var fusedNodes = dom.nodes
-        var ocrFusedCount = 0
-        var ocrRawCount = 0
-        var ocrUs = 0
-        var jpegBytes: ByteArray? = null
+        // HARD RULE 1: Permanently bypass Layer 2 OCR & HardwareFrameGrabber visual capture (0ms overhead).
+        val fusedNodes = dom.nodes
+        val ocrFusedCount = 0
+        val ocrRawCount = 0
+        val ocrUs = 0
+        val jpegBytes: ByteArray? = null
 
-        val runOcr = allowOcr && DomOcrFuser.shouldRunOcr(dom, intent.primaryUtterance, lastFailed)
-        if (runOcr) {
-            val ocrT0 = SystemClock.elapsedRealtimeNanos()
-            val grabStartMs = SystemClock.elapsedRealtime()
-            val grabbed = async { HardwareFrameGrabber.grabBounded(maxSide = 512, timeoutMs = FRAME_GRAB_BUDGET_MS) }.await()
-            if (grabbed != null) {
-                try {
-                    val remMs = (COMBINED_OCR_CEILING_MS - (SystemClock.elapsedRealtime() - grabStartMs)).coerceAtLeast(0L)
-                    val boxes = if (remMs >= 20L) {
-                        LocalOcrEngine.recognizeBounded(grabbed, timeoutMs = remMs)
-                    } else emptyList()
-                    ocrRawCount = boxes.size
-                    val (merged, added) = DomOcrFuser.fuse(dom, boxes)
-                    fusedNodes = merged
-                    ocrFusedCount = added
-                    if (DomOcrFuser.needsVisualAttachment(dom, boxes.size)) {
-                        jpegBytes = HardwareFrameGrabber.compressJpeg(grabbed, maxSide = 512, quality = 45)
-                    }
-                } finally {
-                    grabbed.recycle()
-                }
-            }
-            ocrUs = ((SystemClock.elapsedRealtimeNanos() - ocrT0) / 1000L).toInt().coerceAtLeast(1)
-        }
-
-        // Update active fused lookup so #id taps resolve both DOM and virtual OCR nodes in <1us
+        // Update active hot lookup so #id taps resolve cached DOM nodes in <1us
         LiveDomIndex.setActiveFusedElements(fusedNodes)
 
         // 3) Pack all 5 layers into the single reusable FlatBufferBuilder

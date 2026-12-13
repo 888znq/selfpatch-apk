@@ -61,7 +61,7 @@ object FastAccessibilityActuator {
 
     private const val TAG = "CommandRouter"
     private const val SELF_PKG = "com.selfpatch.app"
-    private const val FAST_TAP_DURATION_MS = 2L
+    private const val FAST_TAP_DURATION_MS = 18L
     private const val FAST_SWIPE_DURATION_MS = 45L
     private const val FAST_POLL_MS = 4L
     private const val SYSTEMUI_PKG = "com.android.systemui"
@@ -221,7 +221,7 @@ object FastAccessibilityActuator {
                     val rect = Rect()
                     target.getBoundsInScreen(rect)
                     val tapLbl = cleanText.ifBlank { cleanId.substringAfter(":id/", cleanId) }.ifBlank { "Element" }
-                    if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    if (clickable != null && clickable.isEnabled && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                         val cx = if (!rect.isEmpty) rect.exactCenterX() else -1f
                         val cy = if (!rect.isEmpty) rect.exactCenterY() else -1f
                         TeachOverlayController.flashTapAt(cx, cy, tapLbl)
@@ -238,6 +238,20 @@ object FastAccessibilityActuator {
         if (fallbackX >= 0 && fallbackY >= 0) {
             val tapLbl = cleanText.ifBlank { cleanId.substringAfter(":id/", cleanId) }.ifBlank { "Tap" }
             return dispatchTap(svc, fallbackX.toFloat(), fallbackY.toFloat(), tapLbl)
+        }
+        if (hasQuery) {
+            val qLow = cleanText.lowercase()
+            val idLow = cleanId.lowercase()
+            val hotHit = LiveDomIndex.getHotSnapshot(maxAgeMs = 1500L, maxElements = 110, forceFresh = false)
+                .nodes
+                .firstOrNull { n ->
+                    (idLow.isNotEmpty() && n.fullViewId.lowercase().contains(idLow)) ||
+                        (qLow.isNotEmpty() && (n.text.equals(qLow, true) || n.desc.equals(qLow, true) || n.shortId.equals(qLow, true)))
+                }
+            if (hotHit != null) {
+                val tapLbl = cleanText.ifBlank { hotHit.shortId }.ifBlank { "HotTap" }
+                return dispatchTap(svc, hotHit.cx.toFloat(), hotHit.cy.toFloat(), tapLbl)
+            }
         }
         return false
     }
@@ -360,7 +374,7 @@ object FastAccessibilityActuator {
         var visited = 0
         var best: AccessibilityNodeInfo? = null
         var bestScore = 0
-        while (queue.isNotEmpty() && visited < 400) {
+        while (queue.isNotEmpty() && visited < 1800) {
             val n = queue.removeFirst()
             visited++
             if (qLow.isNotEmpty()) {
@@ -1304,7 +1318,7 @@ object FastAccessibilityActuator {
         val queue = ArrayDeque<AccessibilityNodeInfo>(256)
         for (r in roots) queue.addLast(r)
 
-        val maxVisited = if (maxElements <= 60) 700 else 3000
+        val maxVisited = if (maxElements <= 60) 1800 else 3000
         var visited = 0
         while (queue.isNotEmpty() && visited < maxVisited) {
             val n = queue.removeFirst()

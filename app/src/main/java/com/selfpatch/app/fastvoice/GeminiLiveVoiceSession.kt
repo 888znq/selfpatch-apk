@@ -193,6 +193,8 @@ object GeminiLiveVoiceSession {
     private val DIRECT_OPS = setOf(SystemOp.APP_SEARCH, SystemOp.MAPS_ROUTE, SystemOp.MAPS_SEARCH, SystemOp.OPEN_URL)
     private val MORE_RE = Regex("\\b(then|and (play|tap|click|open|select|type|scroll|turn|start|send|call|press))\\b")
     private val FUSED_DONE_RE = Regex(";\\s*N\\s*;?\\s*$", RegexOption.IGNORE_CASE)
+    private val PREF_ARROW_SEP_RE = Regex(">\\s*(?=(?:[OTCEIUMQSWK]:|I0:|[BHN](?:\$|;|>|\\s)))", RegexOption.IGNORE_CASE)
+    private val VOLATILE_T_OP_RE = Regex("(^|;)\\s*T:\\d+", RegexOption.IGNORE_CASE)
     @Volatile private var preferredEndpointIdx = 0
     private const val IR_REPLY_WATCHDOG_MS = 2000L
     // Last IR packet in flight: if the server stays silent the socket is dead -> recycle WS + resend once per turn epoch
@@ -331,6 +333,7 @@ object GeminiLiveVoiceSession {
     @Volatile private var lastActivityAtMs = 0L
     private val totalOutFramesWritten = AtomicLong(0L)
     @Volatile private var allowDisambigAudio = false
+    @Volatile private var localMicPausedByVoicePrompt = false
     private val disambigAudioChunks = AtomicLong(0L)
     private var disambigAudioDoneRunnable: Runnable? = null
     private val turnHadToolCall = AtomicBoolean(false)
@@ -418,8 +421,8 @@ object GeminiLiveVoiceSession {
                 intent = intentSnap,
                 turnGen = gen,
                 forceFreshDom = false,
-                maxDomElements = 55,
-                allowOcr = true
+                maxDomElements = 95,
+                allowOcr = false
             )
             val emitted = ContextWireEmitter.emitToOpcodeIr(packed.frame, preSteps, gen, packed.loopWarning)
             PerceptionAssembler.logMetrics(packed, emitted.wireUs)
@@ -444,7 +447,6 @@ object GeminiLiveVoiceSession {
                 lastIrTxElapsedMs = SystemClock.elapsedRealtime()
                 Log.i(TAG, "IR-TX [${packet.length}c] -> $spokenPhrase")
                 runCatching { ws.send(msg.toString()) }
-                sendPackedVisualIfPresent(ws, packed)
                 armTxWatchdog(ws, packet, gen)
             }
         }
@@ -590,8 +592,8 @@ object GeminiLiveVoiceSession {
                 intent = intentSnap,
                 turnGen = gen,
                 forceFreshDom = true,
-                maxDomElements = 55,
-                allowOcr = true
+                maxDomElements = 95,
+                allowOcr = false
             )
             val emitted = ContextWireEmitter.emitToOpcodeIr(packed.frame, emptyList(), gen, packed.loopWarning)
             val packet = WorkflowTeachController.formatStepPacket(guidance, cur, gen, emitted.text)
@@ -609,12 +611,9 @@ object GeminiLiveVoiceSession {
                 if (wsMinGen < 0L) wsMinGen = gen
                 activeHopGen = -1L
                 turnHadToolCall.set(false)
-                prepareDisambigAudioOutput("", recycleOnDone = false)
-                voicePromptRespSentAtMs = SystemClock.elapsedRealtime()
                 lastIrTxElapsedMs = SystemClock.elapsedRealtime()
                 Log.i(TAG, "TEACH-STEP-TX [${packet.length}c] intent=${cur.intent} guide='$guidance'")
                 runCatching { ws.send(msg.toString()) }
-                sendPackedVisualIfPresent(ws, packed)
                 armTxWatchdog(ws, packet, gen)
             } else {
                 val key = currentApiKey.ifBlank { CommandRegistry.effectiveGeminiKey() }
@@ -844,6 +843,7 @@ object GeminiLiveVoiceSession {
         pendingVoiceFallbackText = ""
         pendingTeachFinishSave = false
         finishDisambigAudioAndResumeMic("stop", resumeMic = false)
+        localMicPausedByVoicePrompt = false
         WorkflowDisambiguator.clear()
         WorkflowTeachController.clear()
         WorkflowVoiceChat.clear()
@@ -1109,7 +1109,8 @@ object GeminiLiveVoiceSession {
                     put("slidingWindow", JSONObject())
                 })
                 put("systemInstruction", JSONObject().apply {
-                    put("parts", JSONArray().put(JSONObject().put("text", sysText)))
+                    val bareMetalPrompt = buildBareMetalSystemInstruction(w, h, apps, ambigGroups)
+                    put("parts", JSONArray().put(JSONObject().put("text", bareMetalPrompt.ifBlank { sysText })))
                 })
                 put("tools", JSONArray().put(JSONObject().apply {
                     put("functionDeclarations", buildToolDeclarations())
@@ -1118,6 +1119,47 @@ object GeminiLiveVoiceSession {
         }
         ws.send(setup.toString())
     }
+
+    private fun buildBareMetalSystemInstruction(w: Int, h: Int, apps: String, ambigGroups: String): String = """
+        LLFHS BARE-METAL DETERMINISTIC DOM EXECUTION ENGINE (ZERO OCR, ZERO OVERLAY, ACTION-FIRST). Screen:${w}x${h}. Apps:$apps.
+        ${if (ambigGroups.isNotEmpty()) "$ambigGroups." else ""}
+        CORE CONTRACT: You are a deterministic opcode compiler. Every clickable/editable element of the active app is ALREADY pre-indexed in Hot-Cache DOM D:. Execute IMMEDIATELY with ZERO spoken chatter. Never hesitate, never ask confirmation before tapping Send/Submit/Call/Confirm (the user explicitly disabled restrictions — act fast and complete the FULL task, even on the first attempt!).
+        Input format: G:n U:"command" [ALT:h2|h3] FG:pkg [DONE:...] | TEL:... | [APPS:label=pkg;...] | [HIST:...] | [WARN:...] | D:id+type:code(label)@x,y;... | R:readable_text | [PREFS:INTENT=pkg[trigger](op1>op2>op3);...] | [AMBIG_GROUPS:group(Label=pkg,...);...].
+        Or disambiguation follow-up: G:n DISAMBIG_REPLY:"user answer" INTENT:KEY PENDING:"original command" OPTIONS:Label=pkg,... | [PREFS:...].
+        Or teaching follow-up: G:n TEACH_START / TEACH_STEP:"user step" / TEACH_FINISH INTENT:KEY TASK:"original task" SO_FAR:"..." | D:...
+        Or voice chat: G:n CHAT_TURN:"user message" | [D:...] | [PREFS:...].
+        Use ALT: to fix STT homophones (e.g. "send hay tu X gmail com" -> send "hi" to X@gmail.com; NEVER glue "hi to" into the email!). Obey WARN: immediately; use TEL: for live device state.
+        INVARIANT 1 (ZERO VISUAL / ZERO CHATTER): Never expect OCR, overlays, or screenshots. On U: turns, emit ONLY ONE tool call (`x(c="...",g=n)`, `save_workflow_pref(...)`, `ask_disambiguate(...)`, or `ask_to_teach(...)`) with ZERO preamble speech; ONLY speak aloud when a tool response explicitly returns `speak_question_now:true`, `speak_brief_hi_now:true`, `speak_confirm_now:true`, `speak_reply_now:true`, or on `CHAT_TURN:`.
+        INVARIANT 2 (HOT-CACHE DOM PRECEDENCE): All clickable/editable UI nodes are pre-loaded in D:. ALWAYS dispatch exact `T:id` (numeric #id from D:) for visible buttons/fields (e.g. `T:12` for Send, `T:34` for keypad), or `E:label` / `C:x,y` from D: coordinates.
+        INVARIANT 3 (PREFERENCE SUPERSEDENCE): Entries in PREFS: (app choices AND taught `>` opcode recipes) are absolute ground truth and override all defaults silently in 1 shot.
+        INVARIANT 4 (COMPLETE EVERY TASK — NEVER STOP HALFWAY): If user says "send hi to X@gmail.com", emit `U:mailto:X@gmail.com?body=hi` WITHOUT `;N` on hop 1, then IMMEDIATELY tap Send via `T:id` (or `E:Send`) + `;N` on hop 2! On in-app Compose screens, NEVER emit `I0:` immediately after tapping a `To:` recipient chip/suggestion (that types the body into `To:`); ALWAYS tap the Compose Body/Message `T:id` from D: first (or finish recipient selection on hop 1 and tap Body + `I0:body` + `T:send;N` on hop 2). Never stop at the compose screen and never ask permission to press Send.
+        OPCODES (semicolon-separated):
+        O:pkgOrApp (open installed app ONLY)
+        T:id (PREFERRED for visible D: items — numeric #id ONLY, e.g. T:34) | E:label (plain label/viewId ONLY, NEVER append @x,y) | C:x,y (raw pixel x,y ONLY — NEVER put a DOM #id in x!)
+        I:text (type+enter) | I0:text (type only)
+        U:url (open URL in saved OPEN_WEBSITE browser) | U:url|pkg (one-off browser override) | U:mailto:addr?subject=...&body=... (pre-filled email compose — omit ;N when sending so hop 2 taps Send via T:id!) | U:settings://wifi|bluetooth|battery|display|sound|location|apps|accessibility|storage|network|developer
+        M:origin to dest (Google Maps route directly)
+        Q:app|query (ONLY for web, song, brave youtube, youtube, yt music, spotify, brave, chrome, play — NEVER use Q: for local apps like files/phone/gmail!)
+        S:u|d|l|r (scroll) | B (back) | H (home) | W:ms (delay)
+        K:OP|target|value (VOLUME_UP/DOWN/SET/MUTE,BRIGHTNESS_UP/DOWN/SET,MEDIA_PLAY/PAUSE/NEXT/PREVIOUS,CLIP_COPY/PASTE,DIRECT_CALL,TORCH_ON/OFF,WIFI_ON/OFF,BT_ON/OFF,GLOBAL_SCREENSHOT,GLOBAL_LOCK)
+        N (done / ignore non-task)
+        EXECUTION ORDER:
+        0) AMBIGUITY GATE (ONLY WHEN 2+ INSTALLED APPS CONFLICT AND NO PREFS):
+           Map command to canonical intent (OPEN_WEBSITE, WEB_SEARCH, PLAY_SONG, CALCULATE, EDIT_IMAGE, EDIT_VIDEO, MANAGE_FILES, SEND_MESSAGE, ORDER_FOOD, BOOK_CAB, PAY_UPI, TAKE_NOTE, WATCH_VIDEO, SHOP_ONLINE, SEND_EMAIL, CALL_CONTACT). NEVER use generic "OPEN_APP"!
+           - App explicitly named -> execute immediately with x().
+           - Standing preference stated ("hamesha Chrome mein", "always Brave") -> call save_workflow_pref(...) immediately.
+           - PREFS: already has an entry -> execute immediately with x() in 1 shot.
+           - Only if 2+ REAL installed apps in AMBIG_GROUPS:/Apps: match with no PREFS: -> call ask_disambiguate(intent, question_hi<=8 words, options_csv, pending_task, g). Speak ONLY that <=8-word Hindi question when speak_question_now:true returns.
+        1) DISAMBIG_REPLY: Match answer to OPTIONS:/Apps: and call save_workflow_pref(..., execute_ops, g). If PENDING needs in-app UI taps (CALCULATE, SEND_MESSAGE, SEND_EMAIL), emit ONLY "O:pkg" WITHOUT ;N in execute_ops so hop 2 immediately finishes using live D:.
+        1B) TEACH MODE (ACT FIRST, SPEAK IN YOUR OWN VOICE WHEN PROMPTED):
+           - Call ask_to_teach ONLY if tool returns failed_repeatedly:true, hop_limit_reached:true, task_unfinished:true, not_installed:true, or loop_aborted:true. Keep question_hi <=10 words. When ask_to_teach returns speak_question_now:true, IMMEDIATELY speak question_hi aloud in your own voice (NO extra tool call) and wait for TEACH_STEP.
+           - On TEACH_START: call ask_to_teach(...) and when speak_question_now:true returns, IMMEDIATELY speak <=6 words aloud in your own voice ("Batao pehla step kya karun?").
+           - On TEACH_STEP: IMMEDIATELY execute the user's step via x(c="...",g=n) WITHOUT ;N (ZERO preamble speech!). When x() returns speak_brief_hi_now:true, IMMEDIATELY speak <=5 words aloud in your own voice ("Ho gaya, aage?") and wait.
+           - On TEACH_FINISH: compile opcode_template using ONLY stable `E:` viewIds/labels from TAUGHT_OPS: separated by `;` (NEVER ephemeral numeric `T:id` and NEVER `>`) and call save_workflow_pref(intent, target_pkg, app_label, method="TAUGHT_WORKFLOW", opcode_template, trigger_phrase, notes, confirm_hi="Save ho gaya", execute_ops="", g=n). When speak_confirm_now:true returns, IMMEDIATELY speak confirm_hi aloud in your own voice.
+        1C) CHAT_TURN: Reply concisely (1-2 sentences) in Hindi/Hinglish/English. Never open Bard on "hello gemini". If user asks for a phone action, execute ALL steps via x() silently without asking confirmation, then give a 1-line confirmation.
+        2) MULTI-STEP RULES: Prefer 1-step OS shortcuts (U:, M:, Q:, K:) first. When replaying PREFS: recipes, ALWAYS convert `>` back to `;` in x(c="..."). On calculator keypads, tap Clear (AC/C) then every digit, operator, and = in ONE burst (e.g. T:18;T:34;T:39;T:37;T:34;T:39;T:41;N). Never emit numeric T:id after O:app in the same call; omit ;N after O:app to get fresh D:, then fire T:id on hop 2 echoing the exact same g.
+        3) Fuse ;N ONLY when the ENTIRE task is finished. If tool returns stale:1 or already_open:true, stop immediately. Separate opcodes ONLY with ';' (never '>').
+    """.trimIndent()
 
     private fun buildToolDeclarations(): JSONArray {
         return JSONArray().apply {
@@ -1381,10 +1423,11 @@ object GeminiLiveVoiceSession {
                 }
             } else if (pendingTeachFinishSave && !turnHadToolCall.get() && inFlightCalls.get() == 0L) {
                 saveTaughtWorkflowFallback("turn_no_tool")
-            } else if (WorkflowVoiceChat.isChatActive() && !turnHadToolCall.get() && inFlightCalls.get() == 0L) {
+            } else if (WorkflowVoiceChat.isChatActive() && inFlightCalls.get() == 0L) {
                 WorkflowVoiceChat.touch()
-                if (!ownsAudioMic()) FastVoiceService.resumeFromLiveSession()
+                ensureLocalMicResumedIfPaused("chat-turn-complete")
             } else if (WorkflowTeachController.isTeaching() && !turnHadToolCall.get() && inFlightCalls.get() == 0L) {
+                ensureLocalMicResumedIfPaused("teach-turn-complete")
                 if (WorkflowTeachController.noteNoActionTurn()) {
                     GeminiLearnerService.cancelSession()
                     recycleStandbyWs()
@@ -1510,8 +1553,8 @@ object GeminiLiveVoiceSession {
                     intent = intentSnap,
                     turnGen = gen,
                     forceFreshDom = true,
-                    maxDomElements = 55,
-                    allowOcr = true
+                    maxDomElements = 95,
+                    allowOcr = false
                 )
                 val emitted = ContextWireEmitter.emitToOpcodeIr(packed.frame, emptyList(), gen, packed.loopWarning)
                 val packet = WorkflowTeachController.formatManualStartPacket(armed, gen, emitted.text)
@@ -1533,7 +1576,6 @@ object GeminiLiveVoiceSession {
                     lastIrTxElapsedMs = SystemClock.elapsedRealtime()
                     Log.i(TAG, "TEACH-START-TX [${packet.length}c] -> $manualTeach")
                     ws.send(msg.toString())
-                    sendPackedVisualIfPresent(ws, packed)
                     armTxWatchdog(ws, packet, gen)
                 }
                 return@launch
@@ -1585,8 +1627,8 @@ object GeminiLiveVoiceSession {
                 intent = intentSnap,
                 turnGen = gen,
                 forceFreshDom = (plan != null && plan.head.isNotEmpty()),
-                maxDomElements = 55,
-                allowOcr = true
+                maxDomElements = 95,
+                allowOcr = false
             )
             val emitted = ContextWireEmitter.emitToOpcodeIr(packed.frame, preSteps, gen, packed.loopWarning)
             PerceptionAssembler.logMetrics(packed, emitted.wireUs)
@@ -1624,12 +1666,8 @@ object GeminiLiveVoiceSession {
                 lastIrTxElapsedMs = SystemClock.elapsedRealtime()
                 Log.i(TAG, "IR-TX [${packet.length}c] -> $phrase")
                 ws.send(msg.toString())
-                sendPackedVisualIfPresent(ws, packed)
                 armTxWatchdog(ws, packet, gen)
                 if (pendingTail.isNotEmpty()) scheduleTailCheck(FIRST_CALL_GRACE_MS)
-                if (packed.frame.elementsLength < 3 && packed.frame.frameBytesLength == 0) {
-                    scope.launch { sendFreshScreenFrame(ws) }
-                }
             }
         }
     }
@@ -1689,7 +1727,7 @@ object GeminiLiveVoiceSession {
             val resultObj = JSONObject()
             when (name) {
                 "x" -> {
-                    val rawOps = args.optString("c", "").trim()
+                    val rawOps = args.optString("c", "").trim().replace(PREF_ARROW_SEP_RE, ";")
                     val fusedDone = FUSED_DONE_RE.containsMatchIn(rawOps)
                     val ops = rawOps.replace(FUSED_DONE_RE, "")
                     val callGen = if (args.has("g")) args.optLong("g", -1L) else -1L
@@ -1739,7 +1777,7 @@ object GeminiLiveVoiceSession {
                     } else if (loopV == 1) {
                         Log.w(TAG, "LOOP repeat x($ops) g=$curGen -> re-launch skipped, fresh D returned")
                         delay(40L)
-                        val repDom = FastAccessibilityActuator.scrapeFullDom(maxElements = 45, publishToOverlay = false, buildDump = false)
+                        val repDom = FastAccessibilityActuator.scrapeFullDom(maxElements = 95, publishToOverlay = false, buildDump = false)
                         resultObj.put("ok", true)
                         resultObj.put("repeat", 1)
                         resultObj.put("hint", "already launched; continue from d with T:/E: and do NOT resend O:/U:/Q:/M:")
@@ -1886,8 +1924,8 @@ object GeminiLiveVoiceSession {
                             val settleT0 = SystemClock.elapsedRealtime()
                             val lastWasOpen = doneList.lastOrNull() is MacroStep.OpenApp
                             var freshDom = if (!allOk) {
-                                // Fast-fail: screen already waited inside executeFastBatch, grab DOM immediately
-                                FastAccessibilityActuator.scrapeFullDom(maxElements = 45, publishToOverlay = false, buildDump = false)
+                                // Fast-fail: screen already waited inside executeFastBatch, grab Hot-Cache DOM immediately
+                                FastAccessibilityActuator.scrapeFullDom(maxElements = 95, publishToOverlay = false, buildDump = false)
                             } else if (parsed.sawOpenApp && lastWasOpen) {
                                 val opened = doneList.lastOrNull() as? MacroStep.OpenApp
                                 if (opened != null) {
@@ -1904,7 +1942,8 @@ object GeminiLiveVoiceSession {
                                 FastAccessibilityActuator.awaitUiChangedFast(
                                     domSigBefore,
                                     maxMs = if (forceContinueAfterOpen) 320L else 80L,
-                                    minElements = if (forceContinueAfterOpen) 8 else 4
+                                    minElements = if (forceContinueAfterOpen) 8 else 4,
+                                    maxElements = 95
                                 )
                             } else {
                                 val tapped = doneList.any { it is MacroStep.ClickByTextOrId || it is MacroStep.ClickCoordinates }
@@ -1919,20 +1958,24 @@ object GeminiLiveVoiceSession {
                                     if (isMailto) {
                                         FastAccessibilityActuator.waitForAppWindow(mailPkg, timeoutMs = 900L)
                                     }
-                                    var domNow = FastAccessibilityActuator.awaitUiChangedFast(domSigBefore, maxMs = 900L, minElements = 8)
-                                    if (isMailto && (domNow.elements.size < 4 || FastAccessibilityActuator.isImePackage(domNow.activePkg))) {
+                                    var domNow = FastAccessibilityActuator.awaitUiChangedFast(domSigBefore, maxMs = 900L, minElements = 8, maxElements = 95)
+                                    val hasSendBtn = domNow.elements.any { el ->
+                                        val blob = "${el.shortCode} ${el.text} ${el.contentDesc}".lowercase()
+                                        blob.contains("send") || el.fullViewId.lowercase().endsWith(":id/send")
+                                    }
+                                    if (isMailto && !hasSendBtn && (domNow.elements.size < 4 || FastAccessibilityActuator.isImePackage(domNow.activePkg))) {
                                         Log.i(TAG, "MAILTO-IME-HIDE dismissing keyboard (fg=${domNow.activePkg}, el=${domNow.elements.size}) to expose Send button")
                                         FastAccessibilityActuator.executeStep(MacroStep.Back)
-                                        delay(260L)
-                                        domNow = FastAccessibilityActuator.scrapeFullDom(maxElements = 55, publishToOverlay = false, buildDump = false)
+                                        delay(220L)
+                                        domNow = FastAccessibilityActuator.scrapeFullDom(maxElements = 95, publishToOverlay = false, buildDump = false)
                                     }
                                     domNow
                                 } else if (tapped) {
-                                    FastAccessibilityActuator.awaitUiChangedFast(domSigBefore, maxMs = 60L, minElements = 4)
+                                    FastAccessibilityActuator.awaitUiChangedFast(domSigBefore, maxMs = 60L, minElements = 4, maxElements = 95)
                                 } else if (direct && MORE_RE.containsMatchIn(sessionTrigger.lowercase())) {
-                                    FastAccessibilityActuator.awaitUiChangedFast(domSigBefore, maxMs = 180L, minElements = 4)
+                                    FastAccessibilityActuator.awaitUiChangedFast(domSigBefore, maxMs = 180L, minElements = 4, maxElements = 95)
                                 } else {
-                                    FastAccessibilityActuator.scrapeFullDom(maxElements = 45, publishToOverlay = false, buildDump = false)
+                                    FastAccessibilityActuator.scrapeFullDom(maxElements = 95, publishToOverlay = false, buildDump = false)
                                 }
                             }
                             val elapsedMs = execDoneMs
@@ -1945,7 +1988,7 @@ object GeminiLiveVoiceSession {
                                 if (tgt2.isNotEmpty() && stillOld && !prePkg.contains(tgt2) && !tgt2.contains(prePkg)) {
                                     Log.w(TAG, "HOP-RETRY screen still $fg after O:$tgt2 -> extra wait")
                                     FastAccessibilityActuator.waitForAppWindow(tgt2, timeoutMs = 450L)
-                                    freshDom = FastAccessibilityActuator.scrapeFullDom(maxElements = 45, publishToOverlay = false, buildDump = false)
+                                    freshDom = FastAccessibilityActuator.scrapeFullDom(maxElements = 95, publishToOverlay = false, buildDump = false)
                                 }
                             }
                             val settleMs = SystemClock.elapsedRealtime() - settleT0
@@ -1959,8 +2002,8 @@ object GeminiLiveVoiceSession {
                                     intent = hopIntent,
                                     turnGen = curGen,
                                     forceFreshDom = forceContinueAfterOpen || !LiveDomIndex.isFreshFor(freshDom.activePkg, maxAgeMs = 160L),
-                                    maxDomElements = 55,
-                                    allowOcr = true
+                                    maxDomElements = 95,
+                                    allowOcr = false
                                 )
                                 val emittedHop = ContextWireEmitter.emitToOpcodeIr(
                                     packedHop.frame, emptyList(), curGen, packedHop.loopWarning
@@ -1970,13 +2013,8 @@ object GeminiLiveVoiceSession {
                                     packedHop.domUs, packedHop.ocrUs, packedHop.telUs, packedHop.histUs,
                                     packedHop.packUs, emittedHop.wireUs, packedHop.ocrFusedCount, packedHop.totalBytes
                                 )
-                                sendPackedVisualIfPresent(ws, packedHop)
-                                if (packedHop.frame.elementsLength < 3 && packedHop.frame.frameBytesLength == 0) {
-                                    scope.launch { sendFreshScreenFrame(ws) }
-                                }
                                 WorkflowPreferenceStore.appendPrefsWire(emittedHop.text)
                             } else {
-                                if (freshDom.elements.size < 3) scope.launch { sendFreshScreenFrame(ws) }
                                 OpcodeIrEngine.compileInputPacket(hopText, emptyList(), freshDom, curGen)
                             }
                             Log.i(TAG, "LAT g=$curGen gemini=${geminiMs}ms exec=${execMs}ms settle=${settleMs}ms fg=${freshDom.activePkg}")
@@ -1986,7 +2024,8 @@ object GeminiLiveVoiceSession {
                             resultObj.put("n", doneList.size)
                             if (parsed.stoppedForFreshDom) resultObj.put("next", 1)
                             if (inChatMode && forceContinueAfterOpen) {
-                                finishDisambigAudioAndResumeMic("chat-multi-hop", resumeMic = false)
+                                pendingVoiceQuestion = ""
+                                pendingVoiceRecycle = false
                                 resultObj.put("chat_mode", true)
                                 resultObj.put("continue_task", sessionTrigger)
                                 resultObj.put(
@@ -2105,7 +2144,6 @@ object GeminiLiveVoiceSession {
                             delay(25L)
                         }
                         val freshDom = FastAccessibilityActuator.scrapeFullDom(maxElements = 95, publishToOverlay = false)
-                        if (freshDom.elements.size < 6) sendFreshScreenFrame(ws)
                         resultObj.put("ok", allOk)
                         resultObj.put("executed_count", doneList.size)
                         if (stoppedForFreshDom) resultObj.put("fresh_dom_ready_for_next_tap", true)
@@ -2146,9 +2184,7 @@ object GeminiLiveVoiceSession {
                     }
                 }
                 "get_screen" -> {
-                    val wantShot = args.optBoolean("with_screenshot", false)
                     val dom = FastAccessibilityActuator.scrapeFullDom(maxElements = 95, publishToOverlay = false)
-                    if (wantShot || dom.elements.size < 6) sendFreshScreenFrame(ws)
                     resultObj.put("ok", true)
                     resultObj.put("ui_tree", dom.neuralDump)
                 }
@@ -2166,7 +2202,6 @@ object GeminiLiveVoiceSession {
                             delay(25L)
                         }
                         val freshDom = FastAccessibilityActuator.scrapeFullDom(maxElements = 95, publishToOverlay = false)
-                        if (freshDom.elements.size < 6) sendFreshScreenFrame(ws)
                         resultObj.put("ok", ok)
                         resultObj.put("tapped_code", el.shortCode)
                         resultObj.put("recorded_steps", GeminiLearnerService.activeSession?.recordedSteps?.size ?: 0)
@@ -2205,7 +2240,6 @@ object GeminiLiveVoiceSession {
                             FastAccessibilityActuator.waitForAppWindow(pkg.ifBlank { label }, timeoutMs = 900L)
                             delay(35L)
                             val freshDom = FastAccessibilityActuator.scrapeFullDom(maxElements = 95, publishToOverlay = false)
-                            if (freshDom.elements.size < 6) sendFreshScreenFrame(ws)
                             resultObj.put("ok", true)
                             resultObj.put("recorded_steps", GeminiLearnerService.activeSession?.recordedSteps?.size ?: 0)
                             resultObj.put("ui_tree", freshDom.neuralDump)
@@ -2230,7 +2264,6 @@ object GeminiLiveVoiceSession {
                         delay(25L)
                     }
                     val freshDom = FastAccessibilityActuator.scrapeFullDom(maxElements = 95, publishToOverlay = false)
-                    if (freshDom.elements.size < 6) sendFreshScreenFrame(ws)
                     resultObj.put("ok", ok)
                     resultObj.put("recorded_steps", GeminiLearnerService.activeSession?.recordedSteps?.size ?: 0)
                     resultObj.put("ui_tree", freshDom.neuralDump)
@@ -2245,7 +2278,6 @@ object GeminiLiveVoiceSession {
                         delay(25L)
                     }
                     val freshDom = FastAccessibilityActuator.scrapeFullDom(maxElements = 95, publishToOverlay = false)
-                    if (freshDom.elements.size < 6) sendFreshScreenFrame(ws)
                     resultObj.put("ok", ok)
                     resultObj.put("recorded_steps", GeminiLearnerService.activeSession?.recordedSteps?.size ?: 0)
                     resultObj.put("ui_tree", freshDom.neuralDump)
@@ -2303,8 +2335,7 @@ object GeminiLiveVoiceSession {
                     val ok = FastAccessibilityActuator.executeStep(MacroStep.Back)
                     if (ok) {
                         GeminiLearnerService.recordLiveStep(MacroStep.Back)
-                        delay(180L)
-                        sendFreshScreenFrame(ws)
+                        delay(120L)
                     }
                     resultObj.put("ok", ok)
                 }
@@ -2391,6 +2422,7 @@ object GeminiLiveVoiceSession {
                         resultObj.put("awaiting_user_reply", true)
                         resultObj.put("speak_question_now", true)
                         resultObj.put("question_to_speak", questionHi)
+                        resultObj.put("hint", "SPEAK ONLY question_to_speak aloud in your native voice right now with NO tool call, then wait for DISAMBIG_REPLY.")
                         resultObj.put("intent", WorkflowPreferenceStore.sanitizeIntentKey(intentKey))
                     }
                 }
@@ -2426,6 +2458,7 @@ object GeminiLiveVoiceSession {
                         resultObj.put("teach_mode", true)
                         resultObj.put("speak_question_now", true)
                         resultObj.put("question_to_speak", questionHi)
+                        resultObj.put("hint", "SPEAK ONLY question_to_speak aloud in your native voice right now with NO tool call, then wait for TEACH_STEP.")
                         resultObj.put("intent", armed.intent)
                     }
                 }
@@ -2440,12 +2473,22 @@ object GeminiLiveVoiceSession {
                         resultObj.put("stale", 1)
                     } else {
                         val activeTeach = WorkflowTeachController.current()
-                        val rawOpsTpl = args.optString("opcode_template", "").trim()
-                            .ifBlank { activeTeach?.recordedOpcodes?.joinToString(";").orEmpty() }
-                        val rawTrig = args.optString("trigger_phrase", "").trim()
-                            .ifBlank { activeTeach?.taskPhrase.orEmpty() }
                         val rawPkg = args.optString("target_pkg", "").trim()
                             .ifBlank { activeTeach?.lastTargetPkg.orEmpty() }
+                        val rawOpsArg = args.optString("opcode_template", "").trim().replace(PREF_ARROW_SEP_RE, ";")
+                        val recordedChain = activeTeach?.recordedOpcodes?.joinToString(";").orEmpty()
+                        val rawOpsTpl = when {
+                            rawOpsArg.isBlank() -> recordedChain
+                            VOLATILE_T_OP_RE.containsMatchIn(rawOpsArg) && recordedChain.isNotBlank() -> {
+                                val prefix = if (rawPkg.isNotBlank() && !recordedChain.startsWith("O:", ignoreCase = true)) {
+                                    "O:$rawPkg;"
+                                } else ""
+                                "$prefix$recordedChain;N"
+                            }
+                            else -> rawOpsArg
+                        }
+                        val rawTrig = args.optString("trigger_phrase", "").trim()
+                            .ifBlank { activeTeach?.taskPhrase.orEmpty() }
                         val rawIntent = args.optString("intent", "").trim()
                             .ifBlank { activeTeach?.intent.orEmpty() }
                         val rawMethod = args.optString("method", if (activeTeach != null) "TAUGHT_WORKFLOW" else "OPEN_URL")
@@ -2478,13 +2521,24 @@ object GeminiLiveVoiceSession {
                             resultObj.put("target_pkg", saved.targetPkg)
                             resultObj.put("synced_cloud", true)
 
-                            val rawExec = args.optString("execute_ops", "").trim()
+                            val rawExec = args.optString("execute_ops", "").trim().replace(PREF_ARROW_SEP_RE, ";")
                             if (rawExec.isEmpty()) {
                                 if (confirmHi.isNotEmpty() && !GeminiLearnerService.suppressAutoCommit) {
-                                    pendingVoiceQuestion = confirmHi
-                                    pendingVoiceRecycle = true
-                                    resultObj.put("speak_confirm_now", true)
-                                    resultObj.put("confirm_to_speak", confirmHi)
+                                    if (activeTeach != null) {
+                                        WorkflowVoiceChat.enterChat()
+                                        pendingVoiceQuestion = confirmHi
+                                        pendingVoiceRecycle = false
+                                        resultObj.put("speak_confirm_now", true)
+                                        resultObj.put("confirm_to_speak", confirmHi)
+                                        resultObj.put("chat_mode", true)
+                                        resultObj.put("hint", "SPEAK confirm_to_speak aloud in your native voice right now with NO tool call; stay ready in voice chat for any follow-up question.")
+                                    } else {
+                                        pendingVoiceQuestion = confirmHi
+                                        pendingVoiceRecycle = true
+                                        resultObj.put("speak_confirm_now", true)
+                                        resultObj.put("confirm_to_speak", confirmHi)
+                                        resultObj.put("hint", "SPEAK ONLY confirm_to_speak aloud in your native voice right now with NO tool call, then STOP.")
+                                    }
                                 } else {
                                     taskDone = !GeminiLearnerService.suppressAutoCommit
                                 }
@@ -2524,7 +2578,8 @@ object GeminiLiveVoiceSession {
                                         val freshDom = FastAccessibilityActuator.awaitUiChangedFast(
                                             domSigBefore,
                                             maxMs = if (forceContinueAfterOpen) 320L else 120L,
-                                            minElements = if (forceContinueAfterOpen) 8 else 4
+                                            minElements = if (forceContinueAfterOpen) 8 else 4,
+                                            maxElements = 95
                                         )
                                         val hopText = if (forceContinueAfterOpen) sessionTrigger else ""
                                         val hopIntent = IntentContextBus.buildForTurn(hopText, IntentContextBus.SRC_HOP_FOLLOWUP)
@@ -2533,13 +2588,12 @@ object GeminiLiveVoiceSession {
                                             intent = hopIntent,
                                             turnGen = curGen,
                                             forceFreshDom = true,
-                                            maxDomElements = 55,
-                                            allowOcr = true
+                                            maxDomElements = 95,
+                                            allowOcr = false
                                         )
                                         val emittedHop = ContextWireEmitter.emitToOpcodeIr(
                                             packedHop.frame, emptyList(), curGen, packedHop.loopWarning
                                         )
-                                        sendPackedVisualIfPresent(ws, packedHop)
                                         resultObj.put("g", curGen)
                                         if (forceContinueAfterOpen) {
                                             Log.i(TAG, "PREF-AUTO-CONTINUE opened ${opened?.packageName} -> finishing '$sessionTrigger'")
@@ -2827,9 +2881,20 @@ object GeminiLiveVoiceSession {
         }
     }
 
+    private fun ensureLocalMicResumedIfPaused(reason: String) {
+        if (localMicPausedByVoicePrompt && !ownsAudioMic() && !GeminiLearnerService.isSpeaking) {
+            localMicPausedByVoicePrompt = false
+            Log.i(TAG, "VOICE-PROMPT resuming paused local mic ($reason)")
+            FastVoiceService.resumeFromLiveSession()
+        }
+    }
+
     private fun prepareDisambigAudioOutput(question: String, recycleOnDone: Boolean = false) {
         disambigAudioDoneRunnable?.let { mainHandler.removeCallbacks(it) }
-        FastVoiceService.pauseForLiveSession()
+        if (!localMicPausedByVoicePrompt) {
+            localMicPausedByVoicePrompt = true
+            FastVoiceService.pauseForLiveSession()
+        }
         disambigAudioChunks.set(0L)
         speakerBusyUntilMs = SystemClock.elapsedRealtime()
         pendingVoiceFallbackText = question.trim()
@@ -2856,7 +2921,10 @@ object GeminiLiveVoiceSession {
     private fun finishDisambigAudioAndResumeMic(reason: String, resumeMic: Boolean = true) {
         disambigAudioDoneRunnable?.let { mainHandler.removeCallbacks(it) }
         disambigAudioDoneRunnable = null
-        if (!allowDisambigAudio) return
+        if (!allowDisambigAudio) {
+            if (resumeMic) ensureLocalMicResumedIfPaused(reason)
+            return
+        }
         allowDisambigAudio = false
         modelSpeaking = false
         val shouldRecycle = recycleAfterVoiceDone
@@ -2874,8 +2942,8 @@ object GeminiLiveVoiceSession {
             }
         }
         Log.i(TAG, "VOICE-PROMPT ended ($reason, chunks=${disambigAudioChunks.get()}) -> resumeMic=$resumeMic recycle=$shouldRecycle")
-        if (resumeMic && !ownsAudioMic()) {
-            FastVoiceService.resumeFromLiveSession()
+        if (resumeMic) {
+            ensureLocalMicResumedIfPaused(reason)
         }
         if (shouldRecycle) {
             GeminiLearnerService.cancelSession(stopLive = false, speakFeedback = false)

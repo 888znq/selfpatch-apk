@@ -411,9 +411,9 @@ object GeminiLearnerService {
 
         init(appCtx)
         TeachOverlayController.attach(appCtx)
-        TeachOverlayController.setAutoDomVisible(true)
+        TeachOverlayController.setAutoDomVisible(false)
 
-        val hudPrompt = "Trying \"$clean\" autonomously using 100% DOM code map..."
+        val hudPrompt = "Trying \"$clean\" autonomously using 100% Hot-Cache DOM..."
         val session = LearningSession(
             triggerName = clean,
             bufferedVectors = mutableListOf(),
@@ -582,7 +582,7 @@ object GeminiLearnerService {
         val appCtx = ctx.applicationContext
         init(appCtx)
         TeachOverlayController.attach(appCtx)
-        TeachOverlayController.setAutoDomVisible(true)
+        TeachOverlayController.setAutoDomVisible(false)
 
         if (activeSession?.longSession == true &&
             (longSessionStarting.get() || GeminiLiveVoiceSession.isActive || activeSession?.restFallbackMode == true)
@@ -834,9 +834,8 @@ object GeminiLearnerService {
             var lastReason = ""
             for (turn in 1..MAX_AUTO_REST_TURNS) {
                 if (activeSession !== session) return
-                val dom = FastAccessibilityActuator.scrapeFullDom(maxElements = 240, publishToOverlay = true)
-                delay(15L)
-                val shotB64 = FastAccessibilityActuator.captureScreenshotBase64(maxSide = 720, quality = 60)
+                val dom = FastAccessibilityActuator.scrapeFullDom(maxElements = 240, publishToOverlay = false)
+                val shotB64: String? = null
                 val apps = CommandRegistry.installedAppLabels.entries.take(65)
                     .joinToString(", ") { "${it.key}=${it.value}" }
                 val doneSteps = session.recordedSteps.joinToString(" -> ") { it.summary() }.ifBlank { "none" }
@@ -1301,9 +1300,8 @@ object GeminiLearnerService {
         guidanceText: String?,
         guidanceWavB64: String?
     ) {
-        val dom = FastAccessibilityActuator.scrapeFullDom(maxElements = 240, publishToOverlay = true)
-        delay(60L)
-        val shotB64 = FastAccessibilityActuator.captureScreenshotBase64(maxSide = 720, quality = 60)
+        val dom = FastAccessibilityActuator.scrapeFullDom(maxElements = 240, publishToOverlay = false)
+        val shotB64: String? = null
         val apps = CommandRegistry.installedAppLabels.entries.take(65)
             .joinToString(", ") { "${it.key}=${it.value}" }
         val existingSteps = session.recordedSteps.joinToString(" -> ") { it.summary() }.ifBlank { "none" }

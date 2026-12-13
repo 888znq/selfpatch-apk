@@ -10,35 +10,17 @@ import java.util.Locale
  */
 object DomOcrFuser {
 
-    private val VISUAL_OR_WEB_PKGS = arrayOf(
-        "brave", "chrome", "firefox", "webview", "maps", "youtube", "games", "unity", "flutter", "camera", "gallery", "photos"
-    )
-
+    // HARD RULE 1: Zero OCR and zero visual screenshot fallbacks — 100% pure Hot-Cache DOM execution.
     fun shouldRunOcr(
-        dom: LiveDomIndex.RichDomSnapshot,
+        @Suppress("UNUSED_PARAMETER") dom: LiveDomIndex.RichDomSnapshot,
         @Suppress("UNUSED_PARAMETER") utterance: String,
-        lastActionFailed: Boolean
-    ): Boolean {
-        if (lastActionFailed) return true
-        if (dom.nodes.size < 8) return true
+        @Suppress("UNUSED_PARAMETER") lastActionFailed: Boolean
+    ): Boolean = false
 
-        var labeledClickable = 0
-        for (n in dom.nodes) {
-            if ((n.isClickable || n.isEditable) && (n.text.isNotEmpty() || n.desc.isNotEmpty())) {
-                labeledClickable++
-            }
-        }
-        if (labeledClickable < 5) return true
-
-        val pkgLow = dom.activePkg.lowercase(Locale.US)
-        return VISUAL_OR_WEB_PKGS.any { pkgLow.contains(it) } && labeledClickable < 18
-    }
-
-    fun needsVisualAttachment(dom: LiveDomIndex.RichDomSnapshot, ocrCount: Int): Boolean {
-        if (dom.nodes.size < 4 && ocrCount < 3) return true
-        val pkgLow = dom.activePkg.lowercase(Locale.US)
-        return (pkgLow.contains("maps") || pkgLow.contains("camera") || pkgLow.contains("photos")) && dom.nodes.size < 10
-    }
+    fun needsVisualAttachment(
+        @Suppress("UNUSED_PARAMETER") dom: LiveDomIndex.RichDomSnapshot,
+        @Suppress("UNUSED_PARAMETER") ocrCount: Int
+    ): Boolean = false
 
     fun fuse(
         dom: LiveDomIndex.RichDomSnapshot,
