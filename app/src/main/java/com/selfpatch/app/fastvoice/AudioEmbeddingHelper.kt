@@ -73,6 +73,15 @@ class AudioEmbeddingHelper(context: Context) {
     private var outputDim = 0
     private var outputFrames = 1
 
+    // Reusable TFLite I/O buffers (zero steady-state allocations per utterance)
+    private var reusablePadded = FloatArray(0)
+    private var reusableInputDirect: ByteBuffer? = null
+    private var reusableInputFloats: java.nio.FloatBuffer? = null
+    private var reusableInputs: Array<Any>? = null
+    private var reusableOutputs: HashMap<Int, Any>? = null
+    private var reusableRawOut = FloatArray(0)
+    private var reusablePooled = FloatArray(0)
+
     // Precomputed DSP tables (zero allocations per frame)
     private val hann = FloatArray(FFT_SIZE) { i ->
         (0.5 - 0.5 * cos(2.0 * PI * i / (FFT_SIZE - 1))).toFloat()
@@ -92,7 +101,7 @@ class AudioEmbeddingHelper(context: Context) {
         runCatching {
             val mapped = mapAssetFile(MODEL_ASSET) ?: return
             val opts = Interpreter.Options().apply {
-                setNumThreads(2)
+                setNumThreads(1)
                 setUseXNNPACK(true)
             }
             val interp = Interpreter(mapped, opts)
@@ -136,6 +145,28 @@ class AudioEmbeddingHelper(context: Context) {
             outputIndex = chosenIdx
             outputDim = outShape.lastOrNull() ?: 128
             outputFrames = if (outShape.size >= 2) outShape[0].coerceAtLeast(1) else 1
+
+            reusablePadded = FloatArray(inputSamples)
+            val expectedInBytes = inTensor.numBytes()
+            if (expectedInBytes == inputSamples * 4) {
+                val db = ByteBuffer.allocateDirect(expectedInBytes).order(ByteOrder.nativeOrder())
+                reusableInputDirect = db
+                reusableInputFloats = db.asFloatBuffer()
+                reusableInputs = arrayOf(db)
+            } else {
+                reusableInputDirect = null
+                reusableInputFloats = null
+                reusableInputs = arrayOf(if (inputRank == 1) reusablePadded else arrayOf(reusablePadded))
+            }
+            val outMap = HashMap<Int, Any>(interp.outputTensorCount)
+            for (i in 0 until interp.outputTensorCount) {
+                val t = interp.getOutputTensor(i)
+                val total = t.shape().fold(1) { acc, dim -> acc * dim.coerceAtLeast(1) }
+                val bytes = maxOf(total * 4, t.numBytes())
+                outMap[i] = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder())
+            }
+            reusableOutputs = outMap
+            reusablePooled = FloatArray(outputDim.coerceAtLeast(1))
 
             interpreter = interp
             tfliteLoaded = true
@@ -201,30 +232,63 @@ class AudioEmbeddingHelper(context: Context) {
         val interp = interpreter ?: return null
         return synchronized(tfliteLock) {
             runCatching {
-                val padded = FloatArray(inputSamples)
+                var padded = reusablePadded
+                if (padded.size != inputSamples) {
+                    padded = FloatArray(inputSamples)
+                    reusablePadded = padded
+                } else {
+                    padded.fill(0f)
+                }
                 val copyLen = minOf(audio.size, inputSamples)
                 // Center short utterances inside the model input window
                 val offset = ((inputSamples - copyLen) / 2).coerceAtLeast(0)
                 System.arraycopy(audio, 0, padded, offset, copyLen)
 
-                val inputObj: Any = if (inputRank == 1) padded else arrayOf(padded)
-                val outputs = HashMap<Int, Any>()
-                for (i in 0 until interp.outputTensorCount) {
-                    val sh = interp.getOutputTensor(i).shape()
-                    val total = sh.fold(1) { acc, dim -> acc * dim.coerceAtLeast(1) }
-                    outputs[i] = ByteBuffer.allocateDirect(total * 4).order(ByteOrder.nativeOrder())
+                val inDirect = reusableInputDirect
+                val inFloats = reusableInputFloats
+                if (inDirect != null && inFloats != null) {
+                    inFloats.clear()
+                    inFloats.put(padded)
+                    inDirect.rewind()
                 }
-                interp.runForMultipleInputsOutputs(arrayOf(inputObj), outputs)
+                val inputs = reusableInputs ?: arrayOf(if (inputRank == 1) padded else arrayOf(padded))
+
+                val outputs = reusableOutputs ?: HashMap<Int, Any>(interp.outputTensorCount).also {
+                    reusableOutputs = it
+                }
+                for (i in 0 until interp.outputTensorCount) {
+                    val t = interp.getOutputTensor(i)
+                    val total = t.shape().fold(1) { acc, dim -> acc * dim.coerceAtLeast(1) }
+                    val neededBytes = maxOf(total * 4, t.numBytes())
+                    val existing = outputs[i] as? ByteBuffer
+                    if (existing == null || existing.capacity() < neededBytes) {
+                        outputs[i] = ByteBuffer.allocateDirect(neededBytes).order(ByteOrder.nativeOrder())
+                    } else {
+                        existing.clear()
+                    }
+                }
+                interp.runForMultipleInputsOutputs(inputs, outputs)
 
                 val buf = (outputs[outputIndex] as ByteBuffer).apply { rewind() }
                 val fb = buf.asFloatBuffer()
-                val raw = FloatArray(fb.remaining())
+                val nFloats = fb.remaining()
+                var raw = reusableRawOut
+                if (raw.size != nFloats) {
+                    raw = FloatArray(nFloats)
+                    reusableRawOut = raw
+                }
                 fb.get(raw)
 
                 // Mean-pool across frames if [frames, dim]
                 val dim = outputDim.coerceAtLeast(1)
-                val frames = (raw.size / dim).coerceAtLeast(1)
-                val pooled = FloatArray(dim)
+                val frames = (nFloats / dim).coerceAtLeast(1)
+                var pooled = reusablePooled
+                if (pooled.size != dim) {
+                    pooled = FloatArray(dim)
+                    reusablePooled = pooled
+                } else {
+                    pooled.fill(0f)
+                }
                 for (fr in 0 until frames) {
                     val base = fr * dim
                     for (d in 0 until dim) pooled[d] += raw[base + d]
@@ -438,6 +502,10 @@ class AudioEmbeddingHelper(context: Context) {
         synchronized(tfliteLock) {
             runCatching { interpreter?.close() }
             interpreter = null
+            reusableInputs = null
+            reusableInputDirect = null
+            reusableInputFloats = null
+            reusableOutputs = null
             tfliteLoaded = false
         }
     }

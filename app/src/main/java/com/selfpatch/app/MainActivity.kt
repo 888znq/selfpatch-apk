@@ -237,6 +237,7 @@ class MainActivity : Activity() {
         CommandRegistry.removeListener(registryListener)
         GeminiLearnerService.onSessionUpdated = null
         FastVoiceService.onUiUpdate = null
+        GeminiMultiTaskBench.onReportReady = null
         super.onDestroy()
     }
 
@@ -311,21 +312,57 @@ class MainActivity : Activity() {
             letterSpacing = 0.08f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val btnBench = makeBtn("BENCH", BG, ACCENT) {
+        lateinit var btnBench: Button
+        btnBench = makeBtn("COMPLEX", BG, ACCENT) {
             if (GeminiMultiTaskBench.isRunning()) {
                 GeminiMultiTaskBench.stop()
+                btnBench.text = "COMPLEX"
+            } else if (!MyAccessibilityService.isRunning) {
+                resultLine.text = "A11Y OFF: click 1-Click Sync & Ready in Vani Studio first"
             } else {
-                GeminiMultiTaskBench.runFullSuite(this)
+                btnBench.text = "STOP"
+                resultLine.text = "Complex bench running: do not touch the phone..."
+                GeminiMultiTaskBench.runReasonSuite(this)
             }
         }.apply {
             setOnLongClickListener {
-                val labels = GeminiMultiTaskBench.SUITE.mapIndexed { i, c -> "${i + 1}. ${c.prompt}" }.toTypedArray()
+                val items = arrayOf(
+                    "R01 tip split (reasoning)",
+                    "R02 battery if/else (reasoning)",
+                    "R03 mega chain (reasoning)",
+                    "All 3 reasoning tasks",
+                    "All 8 long chains",
+                    "Old 20 short tasks",
+                    "Show last report"
+                )
                 AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Force Single Gemini Multi-Task")
-                    .setItems(labels) { _, which -> GeminiMultiTaskBench.runSingleByIndex(this@MainActivity, which) }
+                    .setTitle("Complex Bench")
+                    .setItems(items) { _, which ->
+                        val ctx = this@MainActivity
+                        if (which == 6) {
+                            showBenchReport(GeminiMultiTaskBench.lastReport)
+                        } else if (!MyAccessibilityService.isRunning) {
+                            resultLine.text = "A11Y OFF: click 1-Click Sync & Ready in Vani Studio first"
+                        } else if (!GeminiMultiTaskBench.isRunning()) {
+                            btnBench.text = "STOP"
+                            when (which) {
+                                0, 1, 2 -> GeminiMultiTaskBench.REASON_SUITE.getOrNull(which)
+                                    ?.let { GeminiMultiTaskBench.runCases(ctx, listOf(it)) }
+                                3 -> GeminiMultiTaskBench.runReasonSuite(ctx)
+                                4 -> GeminiMultiTaskBench.runLongSuite(ctx)
+                                else -> GeminiMultiTaskBench.runFullSuite(ctx)
+                            }
+                        }
+                    }
                     .setNegativeButton("Close", null)
                     .show()
                 true
+            }
+        }
+        GeminiMultiTaskBench.onReportReady = { rep ->
+            runOnUiThread {
+                btnBench.text = "COMPLEX"
+                showBenchReport(rep)
             }
         }
         val btnAllTasks = makeBtn("ALL TASKS", TEXT_PRI, SURFACE) { setSettingsVisible(true) }
@@ -1177,7 +1214,7 @@ class MainActivity : Activity() {
             hasErr -> "ERR · ${FastVoiceService.lastError}"
             !voiceOn -> "VOICE OFF"
             geminiOn -> if (activeTask.isNotEmpty()) "AUTO · GEMINI ($activeTask)" else "AUTO · GEMINI LIVE"
-            else -> "AUTO · FASTEST O(1)"
+            else -> "GEMINI READY"
         }
         if (dashEngineBadge.text != badgeTxt) {
             dashEngineBadge.text = badgeTxt
@@ -1350,6 +1387,32 @@ class MainActivity : Activity() {
         row.addView(makeBtn(posLabel, posFg, posBg) { runItem(item, true) })
         row.addView(makeBtn(negLabel, negFg, negBg) { runItem(item, false) })
         return row
+    }
+
+    private fun showBenchReport(report: String) {
+        val body = report.ifBlank { "No bench report yet. Tap COMPLEX first." }
+        val tv = TextView(this).apply {
+            text = body
+            setTextColor(TEXT_PRI)
+            textSize = 9.5f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(px(10), px(8), px(10), px(8))
+        }
+        val sv = ScrollView(this).apply {
+            setBackgroundColor(BG)
+            addView(tv)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Bench Report")
+            .setView(sv)
+            .setPositiveButton("Copy") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("bench_report", body))
+                resultLine.text = "Bench report copied (${body.length} chars)"
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun showTeachPromptDialog() {

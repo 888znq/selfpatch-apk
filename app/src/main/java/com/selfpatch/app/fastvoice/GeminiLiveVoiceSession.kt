@@ -14,12 +14,13 @@ import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -32,6 +33,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -60,7 +62,16 @@ object GeminiLiveVoiceSession {
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val execDispatcher = Executors.newFixedThreadPool(2) { r ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            r.run()
+        }, "GeminiBareMetalExec").apply {
+            priority = Thread.MAX_PRIORITY
+            isDaemon = true
+        }
+    }.asCoroutineDispatcher()
+    private val scope = CoroutineScope(SupervisorJob() + execDispatcher)
     private val wsClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -98,8 +109,74 @@ object GeminiLiveVoiceSession {
     private var resumptionHandle: String? = null
     @Volatile var onBenchToolExecuted: ((ops: String, stepsOk: Int, allOk: Boolean, elapsedFromTxMs: Long) -> Unit)? = null
     @Volatile var onBenchTurnComplete: ((elapsedFromTxMs: Long) -> Unit)? = null
+    /** Per-hop latency split: geminiMs = wait for Gemini's reply, execMs = opcode execution, settleMs = UI settle wait. */
+    @Volatile var onBenchLatency: ((geminiMs: Long, execMs: Long, settleMs: Long) -> Unit)? = null
     @Volatile private var lastIrTxElapsedMs: Long = 0L
+    @Volatile private var lastToolRespSentMs: Long = 0L
+    @Volatile private var turnSettleMs: Long = 0L
+    // Loop guard (per turn epoch): identical opcode packets repeated back-to-back
+    @Volatile private var loopGen: Long = -1L
+    @Volatile private var loopLastOps: String = ""
+    @Volatile private var loopRepeats: Int = 0
+    @Volatile private var loopAbortedGen: Long = -1L
     private var reconnectAttempts = 0
+
+    private fun isLaunchOnly(steps: List<MacroStep>): Boolean =
+        steps.isNotEmpty() && steps.all { it is MacroStep.OpenApp || (it is MacroStep.SystemAction && it.op in DIRECT_OPS) }
+
+    private fun launchKey(st: MacroStep): String? = when {
+        st is MacroStep.OpenApp -> "O:" + st.packageName.ifBlank { st.appLabel }.lowercase()
+        st is MacroStep.SystemAction && st.op in DIRECT_OPS -> "S:${st.op}|${st.target}|${st.value}"
+        else -> null
+    }
+
+    private fun sameLaunchStep(a: MacroStep, b: MacroStep): Boolean {
+        val ka = launchKey(a) ?: return false
+        return ka == launchKey(b)
+    }
+
+    private fun recordedHasRepeatedLaunch(steps: List<MacroStep>): Boolean {
+        val seen = HashSet<String>()
+        for (st in steps) {
+            val k = launchKey(st) ?: continue
+            if (!seen.add(k)) return true
+        }
+        return false
+    }
+
+    private fun recordStepDeduped(st: MacroStep) {
+        val last = GeminiLearnerService.activeSession?.recordedSteps?.lastOrNull()
+        if (last != null && sameLaunchStep(last, st)) {
+            Log.i(TAG, "SKIP duplicate record ${st.summary()}")
+            return
+        }
+        GeminiLearnerService.recordLiveStep(st)
+    }
+
+    /** 0 = fine, 1 = identical launch-only packet repeated (skip re-launch), 2 = loop -> abort this turn. */
+    private fun loopVerdict(gen: Long, ops: String, steps: List<MacroStep>): Int {
+        if (loopAbortedGen == gen) return 2
+        if (loopGen != gen) {
+            loopGen = gen
+            loopLastOps = ""
+            loopRepeats = 0
+        }
+        val key = ops.lowercase().replace(" ", "")
+        if (key == loopLastOps) {
+            loopRepeats++
+        } else {
+            loopLastOps = key
+            loopRepeats = 0
+        }
+        if (steps.isNotEmpty() && steps.all { it is MacroStep.Scroll }) return 0
+        val launch = isLaunchOnly(steps)
+        val limit = if (launch) 2 else 3
+        if (loopRepeats >= limit) {
+            loopAbortedGen = gen
+            return 2
+        }
+        return if (launch && loopRepeats == 1) 1 else 0
+    }
     private val failedAppCache = ConcurrentHashMap<String, Long>()
     // Turn epoch: bumped on every new task / guided turn / session end. Packets carry G:n, tool calls echo g=n.
     private val taskGen = AtomicLong(0L)
@@ -107,12 +184,84 @@ object GeminiLiveVoiceSession {
     @Volatile private var lastServerMsgAtMs = 0L
     private val DIRECT_OPS = setOf(SystemOp.APP_SEARCH, SystemOp.MAPS_ROUTE, SystemOp.MAPS_SEARCH, SystemOp.OPEN_URL)
     private val MORE_RE = Regex("\\b(then|and (play|tap|click|open|select|type|scroll|turn|start|send|call|press))\\b")
-    private const val IR_REPLY_WATCHDOG_MS = 3000L
+    private val FUSED_DONE_RE = Regex(";\\s*N\\s*;?\\s*$", RegexOption.IGNORE_CASE)
+    @Volatile private var preferredEndpointIdx = 0
+    private const val IR_REPLY_WATCHDOG_MS = 2000L
     // Last IR packet in flight: if the server stays silent the socket is dead -> recycle WS + resend once per turn epoch
     @Volatile private var lastTxPacket: String? = null
     @Volatile private var lastTxGen = -1L
     @Volatile private var recoveredGen = -1L
     @Volatile private var resendPacket: String? = null
+    @Volatile private var pendingTail: List<String> = emptyList()
+    @Volatile private var pendingTailGen = -1L
+    private val tailLock = Any()
+    private val toolCallsSeen = AtomicLong(0L)
+    private val toolRespsSent = AtomicLong(0L)
+    private val inFlightCalls = AtomicLong(0L)
+    private val staleStreak = AtomicLong(0L)
+    @Volatile private var tailRunning = false
+    @Volatile private var awaitUntilMs = 0L
+    private const val TAIL_QUIET_MS = 1800L
+    private const val MAX_MID_CALLS = 5L
+    private val midBudget = AtomicLong(-1L)
+    private const val FIRST_CALL_GRACE_MS = 6000L
+
+    fun benchHold(): Boolean =
+        inFlightCalls.get() > 0L || tailRunning || pendingTail.isNotEmpty() ||
+            SystemClock.elapsedRealtime() < awaitUntilMs
+
+    private fun recycleStandbyWs() {
+        staleStreak.set(0L)
+        val old = currentWs
+        currentWs = null
+        running.set(false)
+        inStandby = false
+        isConnected = false
+        setupAcked.set(false)
+        runCatching { old?.cancel() }
+        Log.i(TAG, "Recycling standby WS (fresh context)")
+        mainHandler.post(standbyWarmRunnable)
+    }
+
+    private fun takePendingTail(gen: Long): List<String> {
+        synchronized(tailLock) {
+            if (pendingTailGen != gen || pendingTail.isEmpty()) return emptyList()
+            val t = pendingTail
+            pendingTail = emptyList()
+            tailRunning = true
+            return t
+        }
+    }
+
+    private fun fireTail(gen: Long) {
+        val tail = takePendingTail(gen)
+        if (tail.isEmpty()) return
+        scope.launch {
+            val t0 = SystemClock.elapsedRealtime()
+            onBenchTurnComplete?.invoke((t0 - lastIrTxElapsedMs).coerceAtLeast(1L))
+            val (tailOk, tailDone) = LocalChainPlanner.execute(tail)
+            if (taskGen.get() == gen) {
+                for (st in tailDone) recordStepDeduped(st)
+            }
+            val elapsed = (SystemClock.elapsedRealtime() - lastIrTxElapsedMs).coerceAtLeast(1L)
+            Log.i(TAG, "LOCAL-TAIL ${tail.size} ops ok=$tailOk in ${SystemClock.elapsedRealtime() - t0}ms (0 gemini)")
+            onBenchToolExecuted?.invoke(tail.joinToString(";"), tailDone.size, tailOk, elapsed)
+            tailRunning = false
+            onBenchTurnComplete?.invoke(elapsed)
+        }
+    }
+
+    private fun scheduleTailCheck(quietMs: Long = TAIL_QUIET_MS) {
+        if (pendingTail.isEmpty()) return
+        val gen = taskGen.get()
+        val respAt = toolRespsSent.get()
+        scope.launch {
+            delay(quietMs)
+            if (taskGen.get() != gen) return@launch
+            if (toolCallsSeen.get() != respAt || toolRespsSent.get() != respAt) return@launch
+            fireTail(gen)
+        }
+    }
 
     private fun armTxWatchdog(ws: WebSocket, packet: String, gen: Long) {
         lastTxPacket = packet
@@ -137,7 +286,7 @@ object GeminiLiveVoiceSession {
         resendPacket = pkt
         setupAcked.set(false)
         isConnected = false
-        currentEndpointIdx = 0
+        currentEndpointIdx = preferredEndpointIdx
         connectCurrentEndpoint()
         return true
     }
@@ -191,6 +340,9 @@ object GeminiLiveVoiceSession {
     fun returnToHotStandby() {
         mainHandler.removeCallbacks(idleWatchdogRunnable)
         taskGen.incrementAndGet()
+        pendingTail = emptyList()
+        tailRunning = false
+        awaitUntilMs = 0L
         isActive = false
         isLongSession = false
         sessionTrigger = ""
@@ -210,10 +362,12 @@ object GeminiLiveVoiceSession {
     fun sendTextIrTurn(spokenPhrase: String) {
         val ws = currentWs ?: return
         if (!running.get() || !setupAcked.get()) return
+        if (GeminiLearnerService.suppressAutoCommit) return
+        midBudget.set(-1L)
         lastActivityAtMs = SystemClock.elapsedRealtime()
         val gen = taskGen.incrementAndGet()
         scope.launch {
-            val dom = FastAccessibilityActuator.getHotDomFast(maxAgeMs = 250L, maxElements = 45)
+            val dom = FastAccessibilityActuator.getHotDomFast(maxAgeMs = 1200L, maxElements = 45, buildDump = false)
             val preSteps = GeminiLearnerService.activeSession?.recordedSteps.orEmpty()
             val packet = OpcodeIrEngine.compileInputPacket(spokenPhrase, preSteps, dom, gen)
             val msg = JSONObject().apply {
@@ -269,8 +423,9 @@ object GeminiLiveVoiceSession {
         isActive = false
         isConnected = false
         setupAcked.set(false)
-        currentEndpointIdx = 0
+        currentEndpointIdx = preferredEndpointIdx
         fallbackTriggered = false
+        resumptionHandle = null
         running.set(true)
         Log.i(TAG, "HOT-STANDBY warming Gemini 4 Live WS in background (mic stays on Fastest O1)")
         connectCurrentEndpoint()
@@ -503,6 +658,11 @@ object GeminiLiveVoiceSession {
                 }
             }
 
+            // OkHttp fires onClosed only after we answer the server's close frame
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 Log.i(TAG, "Gemini Live WS closed ($model) code=$code reason=$reason")
                 if (!running.get() || webSocket !== currentWs) return
@@ -517,7 +677,11 @@ object GeminiLiveVoiceSession {
                     inStandby = false
                     isConnected = false
                     currentWs = null
-                    mainHandler.postDelayed(standbyWarmRunnable, 1200L)
+                    val missing = !setupAcked.get() && reason.contains("not found", ignoreCase = true) &&
+                        currentEndpointIdx + 1 < LIVE_ENDPOINTS.size
+                    if (missing) preferredEndpointIdx = currentEndpointIdx + 1
+                    // Expired hot socket or missing model rewarms at once; other rejections back off
+                    mainHandler.postDelayed(standbyWarmRunnable, if (missing || setupAcked.get()) 200L else 15_000L)
                     return
                 }
                 if (tryIrRecover("closed:$code")) return
@@ -560,23 +724,23 @@ object GeminiLiveVoiceSession {
             S:u|d|l|r (scroll) | B (back) | H (home) | W:ms (delay)
             K:OP|target|value (VOLUME_UP/DOWN/SET/MUTE,BRIGHTNESS_UP/DOWN/SET,MEDIA_PLAY/PAUSE/NEXT/PREVIOUS,CLIP_COPY/PASTE,DIRECT_CALL,TORCH_ON/OFF,WIFI_ON/OFF,BT_ON/OFF,GLOBAL_SCREENSHOT,GLOBAL_LOCK)
             N (ignore non-task)
-            RULES:
-            1) Prefer 1-step shortcuts (U:, M:, Q:, K:) over multi-tap UI whenever possible.
-            2) Batch same-screen ops in ONE call (e.g. "T:17;I:hello").
-            3) After O:app, stop and wait for returned fresh D: before emitting T:id on the new screen.
-            4) If tool returns ok:false or not_installed:true, do NOT retry the same failed O:app.
-            5) After task finishes, stop calling x (app auto-saves after 4s silence).
+            RULES (BARE-METAL ONE-SHOT COMPILER — SPEED OVER PERFECTION):
+            1) ALWAYS prefer 1-step OS shortcuts (U:, M:, Q:, K:) over multi-tap UI.
+            2) ONE-SHOT MULTI-STEP COMPILING: Compile the ENTIRE task (even across apps/screens) into ONE single x(c="...;N",g=n) call using O:app, E:label, I:/I0:, S:, K:, Q:, M:, U:, B, H whenever labels/inputs are predictable (e.g. "O:com.android.settings;E:Battery;E:Battery usage;N" or "O:com.google.android.calculator;E:7;E:5;E:plus;E:2;E:5;E:equals;N" or "O:com.google.android.gm;E:Compose;E:Subject;I0:test run;N"). The phone executes every step locally at bare-metal speed in ONE burst; if any E: misses it auto-returns fresh D:.
+            3) ONLY omit ;N and wait for fresh D:/R: when a later step genuinely needs unknown dynamic screen data (reading battery %, tapping a dynamic search result/contact) or if a previous step returned ok:false. Never emit numeric T:id after O:app in the same call (use E:label after O:app).
+            4) ALWAYS fuse ;N onto the final opcode of your last call (even when U: ends with [FIN]) instead of wasting a separate N round-trip. NEVER speak. ZERO verification taps.
+            5) If tool returns ok:false or not_installed:true, do NOT retry the same failed O:app. If stale:1 or already_open:true, stop immediately.
             6) After Q:/M:/U: succeeded the target app is already open: NEVER add O:app afterwards.
-            7) If the tool result has stale:1 or already_open:true, stop immediately and call nothing more.
-            8) Separate opcodes ONLY with ';' (never '|' or '|||'), e.g. K:TORCH_ON;O:com.android.settings. T: takes a numeric D: id only, never text; use E:text to tap by label.
-            9) K:VOLUME_SET|music|50 and K:BRIGHTNESS_SET||30 take the spoken percent number (0-100) as value.
-            10) If the task has more actions after O:/Q:/M:/U: (e.g. "play the first video", "open the first contact", "type subject"), wait for the returned D: and continue; do not stop early.
-            11) If the tool result has err:bad_opcode, resend ONLY a corrected clean opcode string.
+            7) Separate opcodes ONLY with ';' (never '|' or '|||'). K:VOLUME_SET|music|50 and K:BRIGHTNESS_SET||30 take 0-100 as value.
+            8) If tool returns err:bad_opcode, resend ONLY a corrected clean opcode string. If repeat:1, continue from d with T:/E:/I: and NEVER resend O:/U:/Q:/M:.
+            9) U: carries ONLY the reasoning part of the task; steps in DONE: already ran and trailing steps run locally on-device—NEVER emit them. Compute known math directly in your head when typing results, and read R: for on-screen values instead of re-tapping.
         """.trimIndent()
 
         val genCfg = JSONObject().apply {
             put("responseModalities", JSONArray().put("AUDIO"))
             put("temperature", 0.0)
+            // 4-live already thinks minimally and 3.8 rejects the field; 2.5 thinks unless told not to
+            if (model.contains("2.5")) put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
             put("speechConfig", JSONObject().apply {
                 put("voiceConfig", JSONObject().apply {
                     put("prebuiltVoiceConfig", JSONObject().apply {
@@ -613,6 +777,8 @@ object GeminiLiveVoiceSession {
             put(JSONObject().apply {
                 put("name", "x")
                 put("description", "Execute compact semicolon-separated bare-metal opcodes (O:,T:,C:,I:,I0:,U:,M:,Q:,S:,E:,K:,B,H,W:,N).")
+                // 3.8/4 Live default to NON_BLOCKING; make the model stop and wait for each result
+                put("behavior", "BLOCKING")
                 put("parameters", JSONObject().apply {
                     put("type", "OBJECT")
                     put("properties", JSONObject().apply {
@@ -640,6 +806,11 @@ object GeminiLiveVoiceSession {
             if (newHandle.isNotEmpty()) {
                 resumptionHandle = newHandle
             }
+        }
+
+        if (msg.has("goAway") && inStandby) {
+            recycleStandbyWs()
+            return
         }
 
         if (msg.has("goAway") && isLongSession) {
@@ -675,7 +846,16 @@ object GeminiLiveVoiceSession {
         if (toolCall != null) {
             val calls = toolCall.optJSONArray("functionCalls")
             if (calls != null && calls.length() > 0) {
-                scope.launch { handleToolCalls(ws, calls) }
+                toolCallsSeen.incrementAndGet()
+                awaitUntilMs = 0L
+                inFlightCalls.incrementAndGet()
+                scope.launch {
+                    try {
+                        handleToolCalls(ws, calls)
+                    } finally {
+                        inFlightCalls.decrementAndGet()
+                    }
+                }
             }
             return
         }
@@ -694,6 +874,8 @@ object GeminiLiveVoiceSession {
                 speakerBusyUntilMs = now + 200L
             }
             val elapsed = if (lastIrTxElapsedMs > 0L) (now - lastIrTxElapsedMs).coerceAtLeast(1L) else 0L
+            Log.i(TAG, "TURN-LAT total=${elapsed}ms settle=${turnSettleMs}ms net=${(elapsed - turnSettleMs).coerceAtLeast(0L)}ms")
+            turnSettleMs = 0L
             onBenchTurnComplete?.invoke(elapsed)
         }
 
@@ -730,12 +912,52 @@ object GeminiLiveVoiceSession {
     private fun sendInitialScreenContext(ws: WebSocket) {
         val gen = taskGen.get()
         scope.launch {
-            val dom = FastAccessibilityActuator.getHotDomFast(maxAgeMs = 300L, maxElements = 45)
-            if (dom.elements.size < 6) {
-                sendFreshScreenFrame(ws)
+            val t0 = SystemClock.elapsedRealtime()
+            var phrase = sessionTrigger.ifBlank { sessionUnmatchedTail }
+            val plan = if (GeminiLearnerService.activeSession?.recordedSteps.orEmpty().isEmpty()) LocalChainPlanner.plan(phrase) else null
+            if (plan == null) {
+                pendingTail = emptyList()
+                midBudget.set(-1L)
+            }
+            if (plan != null) {
+                midBudget.set(MAX_MID_CALLS)
+                awaitUntilMs = SystemClock.elapsedRealtime() + 20_000L
+                if (plan.head.isNotEmpty()) {
+                    val (headOk, headDone) = LocalChainPlanner.execute(plan.head)
+                    for (st in headDone) recordStepDeduped(st)
+                    Log.i(TAG, "LOCAL-HEAD ${plan.head.size} ops ok=$headOk in ${SystemClock.elapsedRealtime() - t0}ms (0 gemini)")
+                    if (plan.mid.isEmpty()) {
+                        awaitUntilMs = 0L
+                        val elapsed = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                        onBenchToolExecuted?.invoke(plan.head.joinToString(";"), headDone.size, headOk, elapsed)
+                        onBenchTurnComplete?.invoke(elapsed)
+                        return@launch
+                    }
+                }
+                if (taskGen.get() != gen) return@launch
+                if (plan.head.isNotEmpty()) {
+                    onBenchToolExecuted?.invoke(
+                        plan.head.joinToString(";"),
+                        plan.head.size,
+                        true,
+                        (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                    )
+                }
+                synchronized(tailLock) {
+                    pendingTail = plan.tail
+                    pendingTailGen = gen
+                }
+                toolCallsSeen.set(0L)
+                toolRespsSent.set(0L)
+                phrase = if (plan.tail.isNotEmpty()) plan.mid + " [FIN]" else plan.mid
+                awaitUntilMs = SystemClock.elapsedRealtime() + FIRST_CALL_GRACE_MS + 2000L
+            }
+            val dom = if (plan != null && plan.head.isNotEmpty()) {
+                FastAccessibilityActuator.scrapeFullDom(maxElements = 45, publishToOverlay = false, buildDump = false)
+            } else {
+                FastAccessibilityActuator.getHotDomFast(maxAgeMs = 1200L, maxElements = 45, buildDump = false)
             }
             val preSteps = GeminiLearnerService.activeSession?.recordedSteps.orEmpty()
-            val phrase = sessionTrigger.ifBlank { sessionUnmatchedTail }
             val packet = OpcodeIrEngine.compileInputPacket(phrase, preSteps, dom, gen)
             val msg = JSONObject().apply {
                 put("clientContent", JSONObject().apply {
@@ -751,12 +973,14 @@ object GeminiLiveVoiceSession {
                 Log.i(TAG, "IR-TX [${packet.length}c] -> $phrase")
                 ws.send(msg.toString())
                 armTxWatchdog(ws, packet, gen)
+                if (pendingTail.isNotEmpty()) scheduleTailCheck(FIRST_CALL_GRACE_MS)
+                if (dom.elements.size < 3) scope.launch { sendFreshScreenFrame(ws) }
             }
         }
     }
 
     private suspend fun sendFreshScreenFrame(ws: WebSocket) {
-        val shotB64 = FastAccessibilityActuator.captureScreenshotBase64(maxSide = 720, quality = 55) ?: return
+        val shotB64 = FastAccessibilityActuator.captureScreenshotBase64(maxSide = 512, quality = 40) ?: return
         val frameMsg = JSONObject().apply {
             put("realtimeInput", JSONObject().apply {
                 put("video", JSONObject().apply {
@@ -774,6 +998,7 @@ object GeminiLiveVoiceSession {
         lastActivityAtMs = SystemClock.elapsedRealtime()
         val responses = JSONArray()
         var closeAfterResponse = false
+        var taskDone = false
 
         for (i in 0 until calls.length()) {
             val call = calls.optJSONObject(i) ?: continue
@@ -786,7 +1011,9 @@ object GeminiLiveVoiceSession {
             val resultObj = JSONObject()
             when (name) {
                 "x" -> {
-                    val ops = args.optString("c", "").trim()
+                    val rawOps = args.optString("c", "").trim()
+                    val fusedDone = FUSED_DONE_RE.containsMatchIn(rawOps)
+                    val ops = rawOps.replace(FUSED_DONE_RE, "")
                     val callGen = if (args.has("g")) args.optLong("g", -1L) else -1L
                     val curGen = taskGen.get()
                     val parsedRaw = OpcodeIrEngine.parseOpcodeProgram(ops)
@@ -794,12 +1021,39 @@ object GeminiLiveVoiceSession {
                     val parsed = if (directDone && parsedRaw.steps.any { it is MacroStep.OpenApp }) {
                         parsedRaw.copy(steps = parsedRaw.steps.filter { it !is MacroStep.OpenApp })
                     } else parsedRaw
-                    if ((callGen in 0L until curGen) || !isActive) {
+                    val staleCall0 = (callGen in 0L until curGen) || !isActive
+                    val overBudget = !staleCall0 && midBudget.get() >= 0L && midBudget.getAndDecrement() == 0L
+                    if (overBudget) {
+                        Log.w(TAG, "MID budget spent g=$curGen -> finishing locally")
+                        fireTail(curGen)
+                    }
+                    val staleCall = staleCall0 || overBudget
+                    if (!staleCall) staleStreak.set(0L)
+                    val loopV = if (!staleCall && !parsed.isNoop && parsed.badTokens == 0) {
+                        loopVerdict(curGen, ops, parsedRaw.steps)
+                    } else 0
+                    if (staleCall) {
                         Log.i(TAG, "STALE x($ops) g=$callGen cur=$curGen active=$isActive -> dropped")
                         resultObj.put("ok", true)
                         resultObj.put("stale", 1)
+                        if (!isActive && staleStreak.incrementAndGet() >= 3L) recycleStandbyWs()
+                    } else if (loopV == 2) {
+                        Log.w(TAG, "LOOP abort x($ops) g=$curGen repeats=$loopRepeats -> stale, recorded steps dropped (no bad save)")
+                        GeminiLearnerService.resetCurrentStepsInSession()
+                        resultObj.put("ok", true)
+                        resultObj.put("stale", 1)
+                    } else if (loopV == 1) {
+                        Log.w(TAG, "LOOP repeat x($ops) g=$curGen -> re-launch skipped, fresh D returned")
+                        delay(40L)
+                        val repDom = FastAccessibilityActuator.scrapeFullDom(maxElements = 45, publishToOverlay = false, buildDump = false)
+                        resultObj.put("ok", true)
+                        resultObj.put("repeat", 1)
+                        resultObj.put("hint", "already launched; continue from d with T:/E: and do NOT resend O:/U:/Q:/M:")
+                        resultObj.put("d", OpcodeIrEngine.compileInputPacket("", emptyList(), repDom, curGen))
                     } else if (parsed.isNoop) {
                         resultObj.put("ok", true)
+                        fireTail(curGen)
+                        taskDone = !GeminiLearnerService.suppressAutoCommit
                     } else if (parsed.badTokens > 0) {
                         Log.w(TAG, "BAD opcode tokens=${parsed.badTokens} in ($ops) -> rejected, nothing executed")
                         resultObj.put("ok", false)
@@ -826,40 +1080,91 @@ object GeminiLiveVoiceSession {
                                 ops.take(30)
                             )
                             val domSigBefore = FastAccessibilityActuator.domSignature(FastAccessibilityActuator.lastDomSnapshot)
+                            val prePkg = FastAccessibilityActuator.currentForegroundPackage().lowercase()
+                            val geminiMs = if (lastToolRespSentMs > lastIrTxElapsedMs) {
+                                SystemClock.elapsedRealtime() - lastToolRespSentMs
+                            } else rxMs
+                            val execT0 = SystemClock.elapsedRealtime()
                             val (allOk, doneList) = FastAccessibilityActuator.executeFastBatch(parsed.steps)
+                            val execMs = SystemClock.elapsedRealtime() - execT0
                             val execDoneMs = if (lastIrTxElapsedMs > 0L) {
                                 (SystemClock.elapsedRealtime() - lastIrTxElapsedMs).coerceAtLeast(1L)
                             } else 0L
-                            if (doneList.any { it is MacroStep.SystemAction && it.op in DIRECT_OPS }) directShortcutGen = curGen
+                            val lastDirectIdx = doneList.indexOfLast { it is MacroStep.SystemAction && it.op in DIRECT_OPS }
+                            val lastNavIdx = doneList.indexOfLast { it is MacroStep.Home || it is MacroStep.Back }
+                            if (lastDirectIdx > lastNavIdx) {
+                                directShortcutGen = curGen
+                            } else if (lastNavIdx > lastDirectIdx) {
+                                directShortcutGen = -1L
+                            }
                             if (!allOk && firstOpen != null && doneList.isEmpty() && openKey.isNotEmpty()) {
                                 failedAppCache[openKey] = SystemClock.elapsedRealtime()
                                 resultObj.put("not_installed", true)
                             }
-                            for (st in doneList) GeminiLearnerService.recordLiveStep(st)
-                            if (parsed.sawOpenApp && doneList.any { it is MacroStep.OpenApp }) {
-                                val opened = doneList.lastOrNull { it is MacroStep.OpenApp } as? MacroStep.OpenApp
-                                if (opened != null) {
-                                    FastAccessibilityActuator.waitForAppWindow(
-                                        opened.packageName.ifBlank { opened.appLabel },
-                                        timeoutMs = 900L
-                                    )
+                            for (st in doneList) recordStepDeduped(st)
+                            // Model marked this as the last step: zero settle, zero DOM scrape, zero extra Gemini hop
+                            if (fusedDone && allOk && !parsed.stoppedForFreshDom &&
+                                !(parsed.sawOpenApp && prePkg == "com.android.systemui")
+                            ) {
+                                Log.i(TAG, "FUSED-DONE g=$curGen gemini=${geminiMs}ms exec=${execMs}ms")
+                                onBenchLatency?.invoke(geminiMs, execMs, 0L)
+                                onBenchToolExecuted?.invoke(ops, doneList.size, true, execDoneMs)
+                                fireTail(curGen)
+                                if (GeminiLearnerService.suppressAutoCommit) {
+                                    onBenchTurnComplete?.invoke(execDoneMs)
+                                    return
                                 }
-                                FastAccessibilityActuator.awaitUiSettled(domSigBefore, maxMs = 700L)
+                                taskDone = true
+                                continue
+                            }
+                            val settleT0 = SystemClock.elapsedRealtime()
+                            val lastWasOpen = doneList.lastOrNull() is MacroStep.OpenApp
+                            var freshDom = if (!allOk) {
+                                // Fast-fail: screen already waited inside executeFastBatch, grab DOM immediately
+                                FastAccessibilityActuator.scrapeFullDom(maxElements = 45, publishToOverlay = false, buildDump = false)
+                            } else if (parsed.sawOpenApp && lastWasOpen) {
+                                val opened = doneList.lastOrNull() as? MacroStep.OpenApp
+                                if (opened != null) {
+                                    val tgt = opened.packageName.ifBlank { opened.appLabel }
+                                    var up = FastAccessibilityActuator.waitForAppWindow(tgt, timeoutMs = 550L)
+                                    if (!up) {
+                                        if (prePkg == "com.android.systemui") {
+                                            FastAccessibilityActuator.executeFastBatch(listOf<MacroStep>(MacroStep.Home, opened))
+                                        }
+                                        up = FastAccessibilityActuator.waitForAppWindow(tgt, timeoutMs = 400L)
+                                    }
+                                    Log.i(TAG, "HOP-WAIT $tgt window=$up pre=$prePkg now=${FastAccessibilityActuator.currentForegroundPackage()}")
+                                }
+                                FastAccessibilityActuator.awaitUiChangedFast(domSigBefore, maxMs = 80L, minElements = 4)
                             } else {
                                 val tapped = doneList.any { it is MacroStep.ClickByTextOrId || it is MacroStep.ClickCoordinates }
                                 val direct = doneList.any { it is MacroStep.SystemAction && it.op in DIRECT_OPS }
                                 if (tapped) {
-                                    FastAccessibilityActuator.awaitUiSettled(domSigBefore, maxMs = 420L)
+                                    FastAccessibilityActuator.awaitUiChangedFast(domSigBefore, maxMs = 60L, minElements = 4)
                                 } else if (direct && MORE_RE.containsMatchIn(sessionTrigger.lowercase())) {
-                                    FastAccessibilityActuator.awaitUiSettled(domSigBefore, maxMs = 650L)
+                                    FastAccessibilityActuator.awaitUiChangedFast(domSigBefore, maxMs = 180L, minElements = 4)
                                 } else {
-                                    delay(20L)
+                                    FastAccessibilityActuator.scrapeFullDom(maxElements = 45, publishToOverlay = false, buildDump = false)
                                 }
                             }
                             val elapsedMs = execDoneMs
                             onBenchToolExecuted?.invoke(ops, doneList.size, allOk, elapsedMs)
-                            val freshDom = FastAccessibilityActuator.scrapeFullDom(maxElements = 45, publishToOverlay = false)
-                            if (freshDom.elements.size < 6) sendFreshScreenFrame(ws)
+                            if (parsed.sawOpenApp && allOk && lastWasOpen && prePkg.isNotEmpty()) {
+                                val tgt2 = (doneList.lastOrNull() as? MacroStep.OpenApp)
+                                    ?.let { it.packageName.ifBlank { it.appLabel }.lowercase() }.orEmpty()
+                                val fg = freshDom.activePkg.lowercase()
+                                val stillOld = fg == prePkg || fg == "com.android.systemui" || fg == "none" || fg == "unknown"
+                                if (tgt2.isNotEmpty() && stillOld && !prePkg.contains(tgt2) && !tgt2.contains(prePkg)) {
+                                    Log.w(TAG, "HOP-RETRY screen still $fg after O:$tgt2 -> extra wait")
+                                    FastAccessibilityActuator.waitForAppWindow(tgt2, timeoutMs = 450L)
+                                    freshDom = FastAccessibilityActuator.scrapeFullDom(maxElements = 45, publishToOverlay = false, buildDump = false)
+                                }
+                            }
+                            val settleMs = SystemClock.elapsedRealtime() - settleT0
+                            turnSettleMs += settleMs
+                            Log.i(TAG, "LAT g=$curGen gemini=${geminiMs}ms exec=${execMs}ms settle=${settleMs}ms fg=${freshDom.activePkg}")
+                            onBenchLatency?.invoke(geminiMs, execMs, settleMs)
+                            if (freshDom.elements.size < 3) scope.launch { sendFreshScreenFrame(ws) }
                             resultObj.put("ok", allOk)
                             resultObj.put("n", doneList.size)
                             if (parsed.stoppedForFreshDom) resultObj.put("next", 1)
@@ -1158,7 +1463,13 @@ object GeminiLiveVoiceSession {
                     val extrasCsv = args.optString("extra_phrases_csv", "")
                     val extras = extrasCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
                     if (extras.isNotEmpty()) GeminiLearnerService.addAliasesToActiveSession(extras, speakFeedback = false)
-                    val saved = GeminiLearnerService.confirmAndHotInject(
+                    val refuseSave = loopAbortedGen == taskGen.get() ||
+                        recordedHasRepeatedLaunch(GeminiLearnerService.activeSession?.recordedSteps.orEmpty())
+                    if (refuseSave) {
+                        Log.w(TAG, "SAVE refused: repeated/looped launch steps -> dropping recorded steps")
+                        GeminiLearnerService.resetCurrentStepsInSession()
+                    }
+                    val saved = if (refuseSave) null else GeminiLearnerService.confirmAndHotInject(
                         overrideTriggerName = overrideName,
                         stopLive = !isLongSession,
                         speakFeedback = false,
@@ -1172,7 +1483,7 @@ object GeminiLiveVoiceSession {
                         resultObj.put("session_continues", isLongSession)
                         if (!isLongSession) closeAfterResponse = true
                     } else {
-                        resultObj.put("error", "no_steps_recorded_yet")
+                        resultObj.put("error", if (refuseSave) "repeated_steps_not_saved" else "no_steps_recorded_yet")
                     }
                 }
                 "ignore_non_task" -> {
@@ -1202,8 +1513,17 @@ object GeminiLiveVoiceSession {
                 put("functionResponses", responses)
             })
         }
+        if (taskDone) {
+            // Never answer N: a reply makes the model call again
+            GeminiLearnerService.cancelSession()
+            recycleStandbyWs()
+            return
+        }
+        toolRespsSent.incrementAndGet()
         if (running.get() && ws === currentWs) {
+            lastToolRespSentMs = SystemClock.elapsedRealtime()
             runCatching { ws.send(respMsg.toString()) }
+            scheduleTailCheck()
         }
 
         if (closeAfterResponse) {

@@ -15,6 +15,7 @@ import android.util.Base64
 import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.selfpatch.app.MyAccessibilityService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -58,9 +59,18 @@ object FastAccessibilityActuator {
 
     private const val TAG = "CommandRouter"
     private const val SELF_PKG = "com.selfpatch.app"
-    private const val FAST_TAP_DURATION_MS = 8L
-    private const val FAST_SWIPE_DURATION_MS = 85L
-    private const val FAST_POLL_MS = 12L
+    private const val FAST_TAP_DURATION_MS = 2L
+    private const val FAST_SWIPE_DURATION_MS = 45L
+    private const val FAST_POLL_MS = 4L
+    private const val SYSTEMUI_PKG = "com.android.systemui"
+    private val DIRECT_UI_OPS = setOf(
+        SystemOp.APP_SEARCH,
+        SystemOp.MAPS_ROUTE,
+        SystemOp.MAPS_SEARCH,
+        SystemOp.OPEN_URL,
+        SystemOp.GLOBAL_QUICK_SETTINGS,
+        SystemOp.GLOBAL_NOTIFICATIONS
+    )
     private val screenshotExec = Executors.newSingleThreadExecutor { r ->
         Thread(r, "FastA11yShot").apply { isDaemon = true }
     }
@@ -73,6 +83,7 @@ object FastAccessibilityActuator {
         private set
     @Volatile var lastDomUpdatedAtMs: Long = 0L
         private set
+    @Volatile var isBatchRunning: Boolean = false
     @Volatile private var lastWarmScheduleMs: Long = 0L
 
     suspend fun executeStep(step: MacroStep, waitBudgetMs: Long = 1600L): Boolean {
@@ -121,16 +132,54 @@ object FastAccessibilityActuator {
         }
     }
 
+    /**
+     * Root of the REAL foreground app window. SystemUI windows (Edge Panel handle, overlay stubs) often steal
+     * rootInActiveWindow; SystemUI only counts when it covers a large part of the screen (shade / QS open).
+     */
+    fun foregroundRoot(svc: AccessibilityService): AccessibilityNodeInfo? {
+        val active = runCatching { svc.rootInActiveWindow }.getOrNull()
+        val activePkg = active?.packageName?.toString().orEmpty()
+        if (active != null && activePkg != SYSTEMUI_PKG) return active
+        val dm = svc.resources.displayMetrics
+        val screenArea = (dm.widthPixels.toLong() * dm.heightPixels.toLong()).coerceAtLeast(1L)
+        if (active != null) {
+            val r = Rect()
+            active.getBoundsInScreen(r)
+            if (r.width().toLong() * r.height().toLong() * 100L >= screenArea * 45L) return active
+        }
+        var best: AccessibilityNodeInfo? = null
+        var bestLayer = Int.MIN_VALUE
+        runCatching {
+            val wins = svc.windows
+            if (wins != null) {
+                for (w in wins) {
+                    if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                    val r = w.root ?: continue
+                    if (r.packageName?.toString() == SYSTEMUI_PKG) continue
+                    if (w.layer > bestLayer) {
+                        bestLayer = w.layer
+                        best = r
+                    }
+                }
+            }
+        }
+        return best ?: active
+    }
+
     suspend fun waitForAppWindow(expectedPkgOrLabel: String, timeoutMs: Long = 1800L): Boolean {
         val svc = MyAccessibilityService.instance ?: return false
         val needle = expectedPkgOrLabel.trim().lowercase()
         if (needle.isEmpty()) return true
-        val startPkg = runCatching { svc.rootInActiveWindow?.packageName?.toString()?.lowercase().orEmpty() }.getOrDefault("")
-        val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(120L, 4000L)
-        while (System.currentTimeMillis() < deadline) {
-            val curPkg = runCatching { svc.rootInActiveWindow?.packageName?.toString()?.lowercase().orEmpty() }.getOrDefault("")
-            if (curPkg.isNotEmpty() && (curPkg == needle || curPkg.contains(needle) || (startPkg.isNotEmpty() && curPkg != startPkg))) {
-                return true
+        val startPkg = runCatching { foregroundRoot(svc)?.packageName?.toString()?.lowercase().orEmpty() }.getOrDefault("")
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs.coerceIn(80L, 2500L)
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val root = runCatching { foregroundRoot(svc) }.getOrNull()
+            val curPkg = root?.packageName?.toString()?.lowercase().orEmpty()
+            if (curPkg.isNotEmpty() && curPkg != SYSTEMUI_PKG &&
+                (curPkg == needle || curPkg.contains(needle) || (startPkg.isNotEmpty() && curPkg != startPkg))
+            ) {
+                // window must also have real content, not just an empty starting window
+                if (root != null && root.childCount > 0) return true
             }
             delay(FAST_POLL_MS)
         }
@@ -148,11 +197,11 @@ object FastAccessibilityActuator {
         val cleanText = text.trim()
         val cleanId = viewId.trim()
         val hasQuery = cleanText.isNotEmpty() || cleanId.isNotEmpty()
-        val deadline = System.currentTimeMillis() + waitBudgetMs.coerceIn(0L, 3000L)
+        val deadline = SystemClock.elapsedRealtime() + waitBudgetMs.coerceIn(0L, 3000L)
 
         if (hasQuery) {
             while (true) {
-                val root = svc.rootInActiveWindow
+                val root = foregroundRoot(svc)
                 val target = if (root != null) findMatchingNode(root, cleanText, cleanId) else null
                 if (target != null) {
                     var clickable: AccessibilityNodeInfo? = target
@@ -172,7 +221,7 @@ object FastAccessibilityActuator {
                         return dispatchTap(svc, rect.exactCenterX(), rect.exactCenterY(), tapLbl)
                     }
                 }
-                if (System.currentTimeMillis() >= deadline) break
+                if (SystemClock.elapsedRealtime() >= deadline) break
                 delay(FAST_POLL_MS)
             }
         }
@@ -189,10 +238,10 @@ object FastAccessibilityActuator {
         submit: Boolean,
         waitBudgetMs: Long = 1000L
     ): Boolean {
-        val deadline = System.currentTimeMillis() + waitBudgetMs.coerceIn(250L, 2500L)
+        val deadline = SystemClock.elapsedRealtime() + waitBudgetMs.coerceIn(80L, 1500L)
         var target: AccessibilityNodeInfo? = null
-        while (System.currentTimeMillis() < deadline) {
-            val root = svc.rootInActiveWindow
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val root = foregroundRoot(svc)
             if (root != null) {
                 target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
                 if (target != null) break
@@ -207,53 +256,126 @@ object FastAccessibilityActuator {
         }
         val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         if (ok && submit) {
-            delay(45L)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val enterOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-            }
-            ShizukuShell.runFast("input keyevent 66")
+            } else false
+            if (!enterOk) ShizukuShell.runFast("input keyevent 66")
         }
         return ok
     }
 
     private suspend fun waitForNode(svc: AccessibilityService, query: String, timeoutMs: Long): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(100L, 12_000L)
-        while (System.currentTimeMillis() < deadline) {
-            val root = svc.rootInActiveWindow
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs.coerceIn(80L, 12_000L)
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val root = foregroundRoot(svc)
             if (root != null && findMatchingNode(root, query, query) != null) return true
             delay(FAST_POLL_MS)
         }
         return false
     }
 
+    private fun isClickableOrParent(n: AccessibilityNodeInfo): Boolean {
+        var cur: AccessibilityNodeInfo? = n
+        var depth = 0
+        while (cur != null && depth < 4) {
+            if (cur.isClickable) return true
+            cur = cur.parent
+            depth++
+        }
+        return false
+    }
+
+    private fun symbolAliases(qLow: String): List<String> = when (qLow) {
+        "plus", "add" -> listOf("+", "plus")
+        "minus", "subtract" -> listOf("−", "-", "minus")
+        "multiply", "times" -> listOf("×", "*", "multiply")
+        "divide", "divided" -> listOf("÷", "/", "divide")
+        "equals", "equal" -> listOf("=", "equals")
+        "point", "dot" -> listOf(".", "point")
+        "percent" -> listOf("%", "percent")
+        "clear", "ac" -> listOf("ac", "c", "clear")
+        else -> emptyList()
+    }
+
+    private fun scoreCandidateNode(n: AccessibilityNodeInfo, qLow: String, aliases: List<String>): Int {
+        val t = n.text?.toString()?.trim()?.lowercase().orEmpty()
+        val d = n.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+        var matchScore = 0
+        if (t == qLow || d == qLow) {
+            matchScore = 60
+        } else if (aliases.isNotEmpty() && (aliases.any { it == t || it == d })) {
+            matchScore = 58
+        } else if (t.contains(qLow) || d.contains(qLow)) {
+            matchScore = 30
+        } else if (aliases.isNotEmpty() && aliases.any { t.contains(it) || d.contains(it) }) {
+            matchScore = 25
+        }
+        if (matchScore == 0) return 0
+        var s = matchScore
+        if (n.isVisibleToUser) s += 20
+        if (isClickableOrParent(n)) s += 25
+        return s
+    }
+
     private fun findMatchingNode(root: AccessibilityNodeInfo, text: String, viewId: String): AccessibilityNodeInfo? {
         if (viewId.isNotEmpty() && viewId.contains(":id/")) {
             val byId = runCatching { root.findAccessibilityNodeInfosByViewId(viewId) }.getOrNull()
-            if (!byId.isNullOrEmpty()) return byId.first()
+            if (!byId.isNullOrEmpty()) {
+                return byId.firstOrNull { it.isVisibleToUser && isClickableOrParent(it) }
+                    ?: byId.firstOrNull { it.isVisibleToUser }
+                    ?: byId.first()
+            }
         }
-        if (text.isNotEmpty()) {
+        val qLow = text.trim().lowercase()
+        val aliases = if (qLow.isNotEmpty()) symbolAliases(qLow) else emptyList()
+        if (qLow.isNotEmpty()) {
             val byText = runCatching { root.findAccessibilityNodeInfosByText(text) }.getOrNull()
-            if (!byText.isNullOrEmpty()) return byText.first()
+            if (!byText.isNullOrEmpty()) {
+                var best: AccessibilityNodeInfo? = null
+                var bestScore = -1
+                for (n in byText) {
+                    val sc = scoreCandidateNode(n, qLow, aliases)
+                    if (sc > bestScore) {
+                        bestScore = sc
+                        best = n
+                    }
+                }
+                if (best != null && bestScore >= 45) return best
+            }
         }
-        // BFS fallback checking contentDescription & partial viewId
-        val qLow = text.lowercase()
-        val idLow = viewId.lowercase()
+        // BFS fallback checking contentDescription, operator aliases & partial viewId
+        val idLow = viewId.trim().lowercase()
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
+        var best: AccessibilityNodeInfo? = null
+        var bestScore = 0
         while (queue.isNotEmpty() && visited < 400) {
             val n = queue.removeFirst()
             visited++
-            val t = n.text?.toString()?.lowercase().orEmpty()
-            val d = n.contentDescription?.toString()?.lowercase().orEmpty()
-            val vid = n.viewIdResourceName?.lowercase().orEmpty()
-            if (qLow.isNotEmpty() && (t.contains(qLow) || d.contains(qLow))) return n
-            if (idLow.isNotEmpty() && vid.contains(idLow)) return n
+            if (qLow.isNotEmpty()) {
+                val sc = scoreCandidateNode(n, qLow, aliases)
+                if (sc > bestScore) {
+                    bestScore = sc
+                    best = n
+                    if (sc >= 100) return n
+                }
+            }
+            if (idLow.isNotEmpty()) {
+                val vid = n.viewIdResourceName?.lowercase().orEmpty()
+                if (vid.contains(idLow)) {
+                    val sc = 40 + (if (n.isVisibleToUser) 20 else 0) + (if (isClickableOrParent(n)) 25 else 0)
+                    if (sc > bestScore) {
+                        bestScore = sc
+                        best = n
+                    }
+                }
+            }
             for (i in 0 until n.childCount) {
                 n.getChild(i)?.let { queue.addLast(it) }
             }
         }
-        return null
+        return best
     }
 
     private fun findFirstEditable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -296,32 +418,66 @@ object FastAccessibilityActuator {
      * Executes a multi-step list at bare-metal local speed (8ms taps, 12ms polls, 12ms gap)
      * so Gemini Live gets the exact same execution speed as Fastest Mode with zero round-trips between steps.
      */
+    suspend fun waitForPackageRam(expectedPkgOrLabel: String, prevPkg: String, timeoutMs: Long = 550L): Boolean {
+        val needle = expectedPkgOrLabel.trim().lowercase()
+        if (needle.isEmpty()) return true
+        val prev = prevPkg.trim().lowercase()
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs.coerceIn(80L, 2500L)
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val cur = MyAccessibilityService.lastPackage.trim().lowercase()
+            if (cur.isNotEmpty() && cur != "(none)" && cur != SYSTEMUI_PKG && cur != SELF_PKG) {
+                if (cur == needle || cur.contains(needle)) return true
+                if (cur != prev && !cur.contains("launcher")) return true
+            }
+            delay(FAST_POLL_MS)
+        }
+        return false
+    }
+
     suspend fun executeFastBatch(steps: List<MacroStep>): Pair<Boolean, List<MacroStep>> {
         val executed = ArrayList<MacroStep>(steps.size)
         var justOpenedTarget: String? = null
-        for ((idx, step) in steps.withIndex()) {
-            if (justOpenedTarget != null &&
-                (step is MacroStep.ClickCoordinates || step is MacroStep.InputText || step is MacroStep.Scroll)
-            ) {
-                waitForAppWindow(justOpenedTarget, timeoutMs = 1100L)
-                delay(30L)
-                justOpenedTarget = null
-            }
-            val waitBudget = if (justOpenedTarget != null) 1200L else 420L
-            val ok = runCatching { executeStep(step, waitBudgetMs = waitBudget) }.getOrDefault(false)
-            Log.i(TAG, "FAST-BATCH [${idx + 1}/${steps.size}] ${step.summary()} -> ok=$ok")
-            if (!ok) return false to executed
-            executed.add(step)
-            if (step is MacroStep.OpenApp) {
-                justOpenedTarget = step.packageName.ifBlank { step.appLabel }
-            } else {
-                justOpenedTarget = null
-                if (step !is MacroStep.Delay && idx < steps.lastIndex) {
-                    delay(12L)
+        var prevPkgBeforeOpen = ""
+        var prevWasUiTransition = false
+        isBatchRunning = true
+        try {
+            for ((idx, step) in steps.withIndex()) {
+                if (justOpenedTarget != null &&
+                    (step is MacroStep.ClickByTextOrId || step is MacroStep.ClickCoordinates ||
+                        step is MacroStep.InputText || step is MacroStep.Scroll)
+                ) {
+                    waitForPackageRam(justOpenedTarget, prevPkgBeforeOpen, timeoutMs = 550L)
+                    if (step is MacroStep.ClickCoordinates) delay(120L)
+                    prevWasUiTransition = true
+                }
+                val waitBudget = when {
+                    prevWasUiTransition && step is MacroStep.ClickByTextOrId && step.fallbackX >= 0 && step.fallbackY >= 0 -> 450L
+                    step is MacroStep.ClickByTextOrId && step.fallbackX >= 0 && step.fallbackY >= 0 -> 0L
+                    prevWasUiTransition -> 1100L
+                    else -> 160L
+                }
+                val pkgBefore = if (step is MacroStep.OpenApp) MyAccessibilityService.lastPackage else ""
+                val ok = runCatching { executeStep(step, waitBudgetMs = waitBudget) }.getOrDefault(false)
+                Log.i(TAG, "FAST-BATCH [${idx + 1}/${steps.size}] ${step.summary()} -> ok=$ok")
+                if (!ok) return false to executed
+                executed.add(step)
+                if (step is MacroStep.OpenApp) {
+                    justOpenedTarget = step.packageName.ifBlank { step.appLabel }
+                    prevPkgBeforeOpen = pkgBefore
+                    prevWasUiTransition = true
+                } else {
+                    justOpenedTarget = null
+                    prevWasUiTransition = step is MacroStep.ClickByTextOrId ||
+                        step is MacroStep.ClickCoordinates ||
+                        step is MacroStep.Back ||
+                        step is MacroStep.Home ||
+                        (step is MacroStep.SystemAction && step.op in DIRECT_UI_OPS)
                 }
             }
+            return true to executed
+        } finally {
+            isBatchRunning = false
         }
-        return true to executed
     }
 
     fun domSignature(s: DomSnapshot?): Int {
@@ -338,16 +494,25 @@ object FastAccessibilityActuator {
      * Waits (<= maxMs) until the UI changed vs sigBefore AND is stable across two polls with real content,
      * so the fresh D: returned to Gemini reflects the new screen instead of the pre-tap one.
      */
-    suspend fun awaitUiSettled(sigBefore: Int, maxMs: Long = 450L, minElements: Int = 6) {
-        val deadline = SystemClock.elapsedRealtime() + maxMs
-        var last = Int.MIN_VALUE
-        while (SystemClock.elapsedRealtime() < deadline) {
-            delay(45L)
-            val snap = scrapeFullDom(maxElements = 45, publishToOverlay = false)
-            val sig = domSignature(snap)
-            if (sig != sigBefore && snap.elements.size >= minElements && sig == last) return
-            last = sig
+    suspend fun awaitUiChangedFast(
+        sigBefore: Int,
+        maxMs: Long = 100L,
+        minElements: Int = 4,
+        maxElements: Int = 45
+    ): DomSnapshot {
+        val deadline = SystemClock.elapsedRealtime() + maxMs.coerceAtLeast(10L)
+        var latest = scrapeFullDom(maxElements = maxElements, publishToOverlay = false, buildDump = false)
+        while (true) {
+            val sig = domSignature(latest)
+            if (sig != sigBefore && latest.elements.size >= minElements) return latest
+            if (SystemClock.elapsedRealtime() >= deadline) return latest
+            delay(10L)
+            latest = scrapeFullDom(maxElements = maxElements, publishToOverlay = false, buildDump = false)
         }
+    }
+
+    suspend fun awaitUiSettled(sigBefore: Int, maxMs: Long = 150L, minElements: Int = 4) {
+        awaitUiChangedFast(sigBefore, maxMs = maxMs, minElements = minElements)
     }
 
     fun warmHotDomAsync(force: Boolean = false) {
@@ -359,22 +524,28 @@ object FastAccessibilityActuator {
         }
     }
 
-    fun getHotDomFast(maxAgeMs: Long = 350L, maxElements: Int = 95): DomSnapshot {
+    fun getHotDomFast(maxAgeMs: Long = 350L, maxElements: Int = 95, buildDump: Boolean = true): DomSnapshot {
         val cached = lastDomSnapshot
         val age = SystemClock.elapsedRealtime() - lastDomUpdatedAtMs
-        val curPkg = runCatching { MyAccessibilityService.instance?.rootInActiveWindow?.packageName?.toString().orEmpty() }.getOrDefault("")
+        val curPkg = currentForegroundPackage()
         if (cached != null && age in 0L..maxAgeMs && cached.elements.isNotEmpty() &&
+            (!buildDump || cached.neuralDump.isNotEmpty()) &&
             (curPkg.isEmpty() || curPkg == cached.activePkg)
         ) {
             return cached
         }
-        return scrapeFullDom(maxElements = maxElements, publishToOverlay = false)
+        return scrapeFullDom(maxElements = maxElements, publishToOverlay = false, buildDump = buildDump)
     }
 
-    fun currentForegroundPackage(): String =
-        runCatching { MyAccessibilityService.instance?.rootInActiveWindow?.packageName?.toString().orEmpty() }
-            .getOrDefault("")
-            .ifBlank { MyAccessibilityService.lastPackage }
+    fun currentForegroundPackage(): String {
+        val svc = MyAccessibilityService.instance
+        val live = if (svc != null) {
+            runCatching { foregroundRoot(svc)?.packageName?.toString().orEmpty() }.getOrDefault("")
+        } else ""
+        if (live.isNotBlank()) return live
+        val last = MyAccessibilityService.lastPackage
+        return if (last == SYSTEMUI_PKG) "" else last
+    }
 
     /**
      * Non-suspending <15ms bare-metal local reflex tap for a pre-matched Hot DOM element.
@@ -382,7 +553,7 @@ object FastAccessibilityActuator {
      */
     fun executeDomElementReflex(el: DomElement): Pair<Boolean, String> {
         val svc = MyAccessibilityService.instance ?: return false to "a11y_offline"
-        val root = svc.rootInActiveWindow
+        val root = foregroundRoot(svc)
         val rect = Rect()
 
         if (root != null) {
@@ -588,18 +759,17 @@ object FastAccessibilityActuator {
             if (launch != null) {
                 runCatching { ctx.applicationContext.startActivity(launch) }
                 val targetPkg = launch.component?.packageName?.lowercase().orEmpty().ifBlank { hintLow }
-                val deadline = SystemClock.elapsedRealtime() + 1000L
+                val deadline = SystemClock.elapsedRealtime() + 600L
                 while (SystemClock.elapsedRealtime() < deadline) {
                     val cur = currentForegroundPackage().lowercase()
                     if (cur.isNotEmpty() && (cur == targetPkg || cur.contains(hintLow) || cur != fgPkg)) break
-                    runCatching { Thread.sleep(15L) }
+                    runCatching { Thread.sleep(6L) }
                 }
-                runCatching { Thread.sleep(60L) }
             }
         }
 
         // 3) Check if an editable field is already ready in the active window
-        var editable = findActiveEditableBlocking(svc, timeoutMs = 120L)
+        var editable = findActiveEditableBlocking(svc, timeoutMs = 80L)
 
         // 3b) Chatter guard: casual speech misheard as "write ..." must not trigger a blind
         // trigger-click + 900ms wait. With no app hint and no ready field, only short payloads may auto-open an input.
@@ -613,11 +783,11 @@ object FastAccessibilityActuator {
 
         // 4) No editable field yet -> auto-click the best search/input trigger from Hot DOM and wait for EditText
         if (editable == null) {
-            val dom = scrapeFullDom(maxElements = 120, publishToOverlay = false)
+            val dom = scrapeFullDom(maxElements = 95, publishToOverlay = false, buildDump = false)
             val trigger = findBestInputTrigger(dom.elements, preferSearch = isSearch)
             if (trigger != null) {
                 executeDomElementReflex(trigger)
-                editable = findActiveEditableBlocking(svc, timeoutMs = 900L)
+                editable = findActiveEditableBlocking(svc, timeoutMs = 550L)
             }
         }
 
@@ -631,11 +801,10 @@ object FastAccessibilityActuator {
         if (!ok) return false to "set_text_failed"
 
         if (submit || isSearch) {
-            runCatching { Thread.sleep(35L) }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val enterOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 targetNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-            }
-            ShizukuShell.runFast("input keyevent 66")
+            } else false
+            if (!enterOk) ShizukuShell.runFast("input keyevent 66")
         }
 
         val tag = if (isSearch) "HOT-SEARCH" else if (submit) "HOT-TYPE+ENTER" else "HOT-TYPE"
@@ -647,13 +816,13 @@ object FastAccessibilityActuator {
     private fun findActiveEditableBlocking(svc: AccessibilityService, timeoutMs: Long): AccessibilityNodeInfo? {
         val deadline = SystemClock.elapsedRealtime() + timeoutMs.coerceIn(0L, 1500L)
         while (true) {
-            val root = svc.rootInActiveWindow
+            val root = foregroundRoot(svc)
             if (root != null) {
                 val hit = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
                 if (hit != null) return hit
             }
             if (SystemClock.elapsedRealtime() >= deadline) return null
-            runCatching { Thread.sleep(15L) }
+            runCatching { Thread.sleep(5L) }
         }
     }
 
@@ -806,29 +975,35 @@ object FastAccessibilityActuator {
     }
 
     private suspend fun dispatchStroke(svc: AccessibilityService, path: Path, durationMs: Long): Boolean =
-        suspendCancellableCoroutine { cont ->
-            val gd = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
-                .build()
-            val ok = runCatching {
-                svc.dispatchGesture(gd, object : AccessibilityService.GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(true)
-                    }
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(false)
-                    }
-                }, null)
-            }.getOrDefault(false)
-            if (!ok && cont.isActive) cont.resume(false)
-        }
+        kotlinx.coroutines.withTimeoutOrNull(maxOf(450L, durationMs + 350L)) {
+            suspendCancellableCoroutine { cont ->
+                val gd = GestureDescription.Builder()
+                    .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
+                    .build()
+                val ok = runCatching {
+                    svc.dispatchGesture(gd, object : AccessibilityService.GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    }, null)
+                }.getOrDefault(false)
+                if (!ok && cont.isActive) cont.resume(false)
+            }
+        } ?: true
 
     fun screenDimensions(): Pair<Int, Int> {
         val dm = MyAccessibilityService.instance?.resources?.displayMetrics ?: return 1080 to 2400
         return dm.widthPixels to dm.heightPixels
     }
 
-    fun scrapeFullDom(maxElements: Int = 260, publishToOverlay: Boolean = true): DomSnapshot {
+    fun scrapeFullDom(
+        maxElements: Int = 260,
+        publishToOverlay: Boolean = true,
+        buildDump: Boolean = true
+    ): DomSnapshot {
         val svc = MyAccessibilityService.instance
         if (svc == null) {
             return DomSnapshot(1080, 2400, "offline", emptyList(), "ACCESSIBILITY_NOT_CONNECTED")
@@ -837,9 +1012,10 @@ object FastAccessibilityActuator {
         val screenW = dm.widthPixels.coerceAtLeast(1)
         val screenH = dm.heightPixels.coerceAtLeast(1)
 
-        val activeRoot = svc.rootInActiveWindow
-        val activePkg = activeRoot?.packageName?.toString().orEmpty().ifBlank { MyAccessibilityService.lastPackage }
+        val activeRoot = foregroundRoot(svc)
+        val activePkg = activeRoot?.packageName?.toString().orEmpty().ifBlank { currentForegroundPackage() }
         val skipSelf = activePkg.isNotBlank() && activePkg != SELF_PKG
+        val skipSysUi = activePkg != SYSTEMUI_PKG
 
         val roots = ArrayList<AccessibilityNodeInfo>(8)
         if (activeRoot != null) roots.add(activeRoot)
@@ -850,6 +1026,7 @@ object FastAccessibilityActuator {
                     val r = w.root ?: continue
                     val wPkg = r.packageName?.toString().orEmpty()
                     if (skipSelf && wPkg == SELF_PKG) continue
+                    if (skipSysUi && wPkg == SYSTEMUI_PKG) continue
                     if (roots.none { it == r }) roots.add(r)
                 }
             }
@@ -868,8 +1045,9 @@ object FastAccessibilityActuator {
         val queue = ArrayDeque<AccessibilityNodeInfo>(256)
         for (r in roots) queue.addLast(r)
 
+        val maxVisited = if (maxElements <= 60) 700 else 3000
         var visited = 0
-        while (queue.isNotEmpty() && visited < 3000) {
+        while (queue.isNotEmpty() && visited < maxVisited) {
             val n = queue.removeFirst()
             visited++
 
@@ -970,28 +1148,31 @@ object FastAccessibilityActuator {
             .take(maxElements.coerceIn(40, 400))
             .mapIndexed { idx, el -> el.copy(index = idx + 1) }
 
-        val sb = StringBuilder(ranked.size * 56 + 96)
-        sb.append("SCR=").append(screenW).append('x').append(screenH)
-            .append(" PKG=").append(activePkg.ifBlank { "unknown" })
-            .append(" N=").append(ranked.size).append('\n')
+        val dumpStr = if (buildDump) {
+            val sb = StringBuilder(ranked.size * 56 + 96)
+            sb.append("SCR=").append(screenW).append('x').append(screenH)
+                .append(" PKG=").append(activePkg.ifBlank { "unknown" })
+                .append(" N=").append(ranked.size).append('\n')
 
-        for (el in ranked) {
-            val tag = when {
-                el.editable -> "E"
-                el.clickable -> "C"
-                el.scrollable -> "S"
-                else -> "T"
+            for (el in ranked) {
+                val tag = when {
+                    el.editable -> "E"
+                    el.clickable -> "C"
+                    el.scrollable -> "S"
+                    else -> "T"
+                }
+                sb.append('#').append(el.index).append(tag).append(' ').append(el.shortCode)
+                if (el.text.isNotEmpty() && !el.text.equals(el.shortCode, ignoreCase = true)) {
+                    sb.append(" \"").append(el.text.take(32).replace('"', '\'')).append('"')
+                } else if (el.contentDesc.isNotEmpty() && !el.contentDesc.equals(el.shortCode, ignoreCase = true)) {
+                    sb.append(" \"").append(el.contentDesc.take(28).replace('"', '\'')).append('"')
+                }
+                sb.append('@').append(el.cx).append(',').append(el.cy).append('\n')
             }
-            sb.append('#').append(el.index).append(tag).append(' ').append(el.shortCode)
-            if (el.text.isNotEmpty() && !el.text.equals(el.shortCode, ignoreCase = true)) {
-                sb.append(" \"").append(el.text.take(32).replace('"', '\'')).append('"')
-            } else if (el.contentDesc.isNotEmpty() && !el.contentDesc.equals(el.shortCode, ignoreCase = true)) {
-                sb.append(" \"").append(el.contentDesc.take(28).replace('"', '\'')).append('"')
-            }
-            sb.append('@').append(el.cx).append(',').append(el.cy).append('\n')
-        }
+            sb.toString()
+        } else ""
 
-        val snap = DomSnapshot(screenW, screenH, activePkg, ranked, sb.toString())
+        val snap = DomSnapshot(screenW, screenH, activePkg, ranked, dumpStr)
         lastDomSnapshot = snap
         lastDomUpdatedAtMs = SystemClock.elapsedRealtime()
         if (publishToOverlay) TeachOverlayController.updateDomElements(ranked)

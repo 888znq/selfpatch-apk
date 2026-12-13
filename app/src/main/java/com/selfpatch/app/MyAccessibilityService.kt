@@ -31,8 +31,10 @@ class MyAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString()
         if (!pkg.isNullOrBlank()) lastPackage = pkg
-        // Always keep RAM Hot DOM Cache fresh in background for 0ms Gemini reflex execution
-        FastAccessibilityActuator.warmHotDomAsync(force = false)
+        // Suppress background DOM Binder scrapes during live batch replay to prevent IPC contention
+        if (!FastAccessibilityActuator.isBatchRunning) {
+            FastAccessibilityActuator.warmHotDomAsync(force = false)
+        }
     }
 
     override fun onInterrupt() {

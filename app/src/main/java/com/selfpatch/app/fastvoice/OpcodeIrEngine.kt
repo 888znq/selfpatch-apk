@@ -66,7 +66,7 @@ object OpcodeIrEngine {
     ): String {
         val sb = StringBuilder(900)
         if (gen >= 0L) sb.append("G:").append(gen).append(' ')
-        sb.append("U:\"").append(spokenPhrase.replace('"', '\'').take(120)).append("\" ")
+        sb.append("U:\"").append(spokenPhrase.replace('"', '\'').take(480)).append("\" ")
         sb.append("FG:").append(dom.activePkg.ifBlank { "unknown" })
         if (preSteps.isNotEmpty()) {
             sb.append(" DONE:").append(preSteps.joinToString(">") { it.summary() })
@@ -100,6 +100,14 @@ object OpcodeIrEngine {
                 sb.append('(').append(extra.replace(';', ' ').replace(')', ' ').take(14)).append(')')
             }
             if (tag != "T") sb.append('@').append(el.cx).append(',').append(el.cy)
+        }
+        var readN = 0
+        for (el in dom.elements) {
+            if (readN >= 8) break
+            if (el.clickable || el.text.isBlank()) continue
+            if (readN == 0) sb.append("\nR:") else sb.append(';')
+            sb.append(el.text.replace(';', ' ').replace('\n', ' ').take(24))
+            readN++
         }
         return sb.toString()
     }
@@ -141,8 +149,14 @@ object OpcodeIrEngine {
             val upper = tok.uppercase(Locale.US)
             when {
                 upper == "N" || upper == "NOOP" -> continue
-                upper == "B" || upper == "BACK" -> steps.add(MacroStep.Back)
-                upper == "H" || upper == "HOME" -> steps.add(MacroStep.Home)
+                upper == "B" || upper == "BACK" -> {
+                    steps.add(MacroStep.Back)
+                    sawDirect = false
+                }
+                upper == "H" || upper == "HOME" -> {
+                    steps.add(MacroStep.Home)
+                    sawDirect = false
+                }
                 upper.startsWith("O:") -> {
                     if (sawDirect) continue
                     val arg = tok.substring(2).trim()
@@ -160,15 +174,14 @@ object OpcodeIrEngine {
                     }
                 }
                 upper.startsWith("T:") -> {
-                    if (sawOpenApp) {
-                        stoppedForFreshDom = true
-                        break
-                    }
                     val argT = tok.substring(2).trim().removePrefix("#")
                     val id = argT.toIntOrNull()
                     if (id == null) {
-                        // Gemini sometimes sends a label instead of a numeric id -> tap by text
+                        // Label tap works directly even after O:app in a single bare-metal burst
                         if (argT.isNotEmpty()) steps.add(MacroStep.ClickByTextOrId(text = argT)) else bad++
+                    } else if (sawOpenApp) {
+                        stoppedForFreshDom = true
+                        break
                     } else {
                         val el = FastAccessibilityActuator.resolveDomElement(id)
                         if (el != null) steps.add(FastAccessibilityActuator.domElementToStep(el)) else bad++
@@ -235,7 +248,7 @@ object OpcodeIrEngine {
                 }
                 upper.startsWith("W:") -> {
                     val ms = tok.substring(2).trim().toLongOrNull()
-                    if (ms != null && ms > 0L) steps.add(MacroStep.Delay(ms.coerceIn(20L, 5000L)))
+                    if (ms != null && ms > 0L) steps.add(MacroStep.Delay(ms.coerceIn(10L, 1500L)))
                 }
                 upper.startsWith("K:") -> {
                     val parts = tok.substring(2).split('|')

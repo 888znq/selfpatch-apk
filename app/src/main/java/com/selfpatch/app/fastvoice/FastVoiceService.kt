@@ -363,7 +363,7 @@ class FastVoiceService : Service() {
             GeminiLearnerService.stopContinuousGeminiMode()
             liveMicPaused = false
             warmPool.execute { reloadIndex() }
-            lastExecution = "AUTO · FASTEST O(1) READY"
+            lastExecution = "GEMINI READY"
             applyEngineMode()
             if (cnn?.isRunning != true) scheduleRestart(80L)
             notifyUi(force = true)
@@ -570,6 +570,13 @@ class FastVoiceService : Service() {
 
         lastHeard = primary
 
+        // Hot actions run locally, reasoning goes to Gemini
+        if (forcedCallback == null) {
+            dispatchCommand(primary, isPartial)
+            notifyUi(force = !isPartial)
+            return
+        }
+
         if (forcedCallback == null && GeminiLearnerService.isSessionActive()) {
             notifyUi(force = !isPartial)
             if (!isPartial) {
@@ -747,6 +754,77 @@ class FastVoiceService : Service() {
 
         if (isPartial && forcedCallback == null) HotPath.arm(applicationContext, execPool)
         notifyUi(force = false)
+    }
+
+    private val chainWords = Regex("\\b(then|and|if|otherwise|calculate|after|phir|aur)\\b")
+    private val commandVerbs = setOf(
+        "open", "go", "set", "search", "play", "turn", "click", "tap", "scroll", "type",
+        "send", "call", "find", "show", "take", "close", "check", "read", "calculate"
+    )
+
+    private fun dispatchCommand(text: String, isPartial: Boolean) {
+        val words = TwoStepCommands.tokenizeSpoken(text)
+        if (words.size < consumedWordCount) consumedWordCount = 0
+        val seg = words.drop(consumedWordCount).dropWhile { it == "then" || it == "and" }.joinToString(" ")
+        if (isPartial && seg == lastUnmatchedPartialNorm && unmatchedStableRunnable != null) return
+        cancelUnmatchedFastTrigger()
+        if (seg.length < 3) return
+
+        val chain = chainWords.containsMatchIn(seg)
+        val hit = if (chain) null else TwoStepCommands.matchTailO1(voiceIndex, seg.split(' '), 0, false)
+            ?.takeIf { it.matchedPhrase == seg }
+        val plan = if (hit != null) null else LocalChainPlanner.plan(seg)?.takeIf { it.mid.isEmpty() && it.head.isNotEmpty() }
+        val appHint = if (consumedWordCount > 0) {
+            lastConsumedTwoStep?.item?.let { it.pkgName.ifBlank { it.name } }.orEmpty()
+        } else ""
+        val reflex = if (chain || hit != null || plan != null) null
+            else HotDomReflex.matchAction(seg, allowFuzzy = !isPartial, contextAppHint = appHint)
+        val typing = reflex is HotDomReflex.ReflexAction.WriteOrSearch || reflex is HotDomReflex.ReflexAction.TypeText
+
+        val waitMs = when {
+            !isPartial -> 0L
+            seg.endsWith(" then") || seg.endsWith(" and") -> 750L
+            hit != null -> if (hit.item.kind == TwoStepKind.ON_OFF) 0L else 60L
+            reflex != null && !typing -> 60L
+            plan != null && plan.head.all { it == "H" || it == "B" } -> 40L
+            else -> 320L
+        }
+
+        val r = Runnable {
+            unmatchedStableRunnable = null
+            if (destroyed || !isRunning || liveMicPaused) return@Runnable
+            val stop = seg == "stop" || seg == "cancel"
+            val hot = hit != null || plan != null || reflex != null
+            if (!hot && !stop && (!seg.contains(' ') ||
+                    (seg.substringBefore(' ') !in commandVerbs && !TaskIntentFilter.isLikelyTask(applicationContext, seg)))
+            ) return@Runnable
+            if (GeminiLearnerService.isSessionActive()) GeminiLearnerService.cancelSession()
+            val t0 = SystemClock.elapsedRealtimeNanos()
+            when {
+                hit != null -> fireTwoStepHit(hit, seg, words.size, t0, isPartial, null)
+                plan != null -> {
+                    consumedWordCount = words.size
+                    Log.i(TAG, "HOT-CHAIN '$seg' ${plan.head}")
+                    execPool.execute { kotlinx.coroutines.runBlocking { LocalChainPlanner.execute(plan.head) } }
+                }
+                reflex != null -> tryFireHotDomReflex(seg, seg, words.size, t0, !isPartial, null, appHint)
+                else -> {
+                    if (isPartial) {
+                        partialHandled = true
+                        listeningNow = false
+                        runCatching { recognizer?.cancel() }
+                        scheduleRestart(20L)
+                    }
+                    if (!stop) {
+                        Log.i(TAG, "GEMINI TASK '$seg'")
+                        GeminiLearnerService.runTask(applicationContext, seg)
+                    }
+                }
+            }
+        }
+        lastUnmatchedPartialNorm = seg
+        unmatchedStableRunnable = r
+        if (waitMs == 0L) r.run() else mainHandler.postDelayed(r, waitMs)
     }
 
     private fun tryFireHotDomReflex(
@@ -1186,7 +1264,7 @@ class FastVoiceService : Service() {
             if (!list.isNullOrEmpty()) handleHypotheses(list, isPartial = false)
             consumedWordCount = 0
             lastConsumedTwoStep = null
-            if (!liveMicPaused) scheduleRestart(40L)
+            if (!liveMicPaused) scheduleRestart(15L)
         }
 
         override fun onError(error: Int) {
@@ -1194,7 +1272,7 @@ class FastVoiceService : Service() {
             if (partialHandled) return
             consumedWordCount = 0
             if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                scheduleRestart(60L)
+                scheduleRestart(25L)
                 return
             }
 

@@ -180,40 +180,59 @@ object CommandRouter {
         val completed = ArrayList<MacroStep>(job.steps.size)
         lastCompletedMacroSteps = emptyList()
         var justOpenedTarget: String? = null
-        for ((idx, step) in job.steps.withIndex()) {
-            if (justOpenedTarget != null && (step is MacroStep.ClickCoordinates || step is MacroStep.InputText || step is MacroStep.Scroll)) {
-                FastAccessibilityActuator.waitForAppWindow(justOpenedTarget, timeoutMs = 1800L)
-                delay(65L)
-                justOpenedTarget = null
-            }
-            val waitBudget = if (justOpenedTarget != null) 2000L else 600L
-            val ok = runCatching { FastAccessibilityActuator.executeStep(step, waitBudgetMs = waitBudget) }.getOrDefault(false)
-            Log.i(TAG, "MACRO [${idx + 1}/${job.steps.size}] ${step.summary()} -> ok=$ok")
-            if (!ok) {
-                lastCompletedMacroSteps = completed.toList()
-                val ms = ((SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L).coerceAtLeast(1L)
-                val msg = "stopped at step ${idx + 1}: ${step.summary()}"
-                lastResultSummary = "${job.triggerName} $msg"
-                TeachOverlayController.flashFailed(job.triggerName, msg)
-                job.onDone?.invoke(false, msg, ms)
-                return
-            }
-            completed.add(step)
-            if (step is MacroStep.OpenApp) {
-                justOpenedTarget = step.packageName.ifBlank { step.appLabel }
-            } else {
-                justOpenedTarget = null
-                if (step !is MacroStep.Delay && idx < job.steps.lastIndex) {
-                    delay(25L)
+        var prevPkgBeforeOpen = ""
+        var prevWasUiTransition = false
+        FastAccessibilityActuator.isBatchRunning = true
+        try {
+            for ((idx, step) in job.steps.withIndex()) {
+                if (justOpenedTarget != null &&
+                    (step is MacroStep.ClickByTextOrId || step is MacroStep.ClickCoordinates ||
+                        step is MacroStep.InputText || step is MacroStep.Scroll)
+                ) {
+                    FastAccessibilityActuator.waitForPackageRam(justOpenedTarget, prevPkgBeforeOpen, timeoutMs = 550L)
+                    if (step is MacroStep.ClickCoordinates) kotlinx.coroutines.delay(120L)
+                    prevWasUiTransition = true
+                }
+                val waitBudget = when {
+                    prevWasUiTransition && step is MacroStep.ClickByTextOrId && step.fallbackX >= 0 && step.fallbackY >= 0 -> 450L
+                    step is MacroStep.ClickByTextOrId && step.fallbackX >= 0 && step.fallbackY >= 0 -> 0L
+                    prevWasUiTransition -> 1100L
+                    else -> 160L
+                }
+                val pkgBefore = if (step is MacroStep.OpenApp) com.selfpatch.app.MyAccessibilityService.lastPackage else ""
+                val ok = runCatching { FastAccessibilityActuator.executeStep(step, waitBudgetMs = waitBudget) }.getOrDefault(false)
+                Log.i(TAG, "MACRO [${idx + 1}/${job.steps.size}] ${step.summary()} -> ok=$ok")
+                if (!ok) {
+                    lastCompletedMacroSteps = completed.toList()
+                    val ms = ((SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L).coerceAtLeast(1L)
+                    val msg = "stopped at step ${idx + 1}: ${step.summary()}"
+                    lastResultSummary = "${job.triggerName} $msg"
+                    TeachOverlayController.flashFailed(job.triggerName, msg)
+                    job.onDone?.invoke(false, msg, ms)
+                    return
+                }
+                completed.add(step)
+                if (step is MacroStep.OpenApp) {
+                    justOpenedTarget = step.packageName.ifBlank { step.appLabel }
+                    prevPkgBeforeOpen = pkgBefore
+                    prevWasUiTransition = true
+                } else {
+                    justOpenedTarget = null
+                    prevWasUiTransition = step is MacroStep.ClickByTextOrId ||
+                        step is MacroStep.ClickCoordinates ||
+                        step is MacroStep.Back ||
+                        step is MacroStep.Home
                 }
             }
+            lastCompletedMacroSteps = completed.toList()
+            val totalMs = ((SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L).coerceAtLeast(1L)
+            val detail = "done (${job.steps.size} steps)"
+            lastResultSummary = "${job.triggerName} $detail [${totalMs}ms]"
+            Log.i(TAG, "MACRO DONE '${job.triggerName}' [${totalMs}ms]")
+            job.onDone?.invoke(true, detail, totalMs)
+        } finally {
+            FastAccessibilityActuator.isBatchRunning = false
         }
-        lastCompletedMacroSteps = completed.toList()
-        val totalMs = ((SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L).coerceAtLeast(1L)
-        val detail = "done (${job.steps.size} steps)"
-        lastResultSummary = "${job.triggerName} $detail [${totalMs}ms]"
-        Log.i(TAG, "MACRO DONE '${job.triggerName}' [${totalMs}ms]")
-        job.onDone?.invoke(true, detail, totalMs)
     }
 
     fun executeDirectSystem(ctx: Context, action: ActionSpec.DirectSystemAction): String {
@@ -419,7 +438,7 @@ object CommandRouter {
     }
 
     private fun setRadioViaShizukuOrSettings(ctx: Context, shellCmd: String, settingsAction: String, okTag: String): String {
-        if (runShizukuShell(shellCmd)) return okTag
+        if (ShizukuShell.runFast(shellCmd) || runShizukuShell(shellCmd)) return okTag
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && settingsAction == Settings.ACTION_WIFI_SETTINGS) {
             ctx.startActivity(Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return "opened_wifi_panel"

@@ -185,10 +185,19 @@ object HotDomReflex {
 
     private val POWER_MENU_EXACT = setOf("power menu", "power dialog", "shutdown menu", "restart menu")
     private val DISMISS_SHADE_EXACT = setOf("close notifications", "hide notifications", "close shade", "dismiss notifications")
+    private val QUICK_SETTINGS_EXACT = setOf("quick settings", "open quick settings", "control center")
+    private val NOTIFICATIONS_EXACT = setOf("open notifications", "notification shade", "pull down notifications")
+    private val VOL_MUTE_SINGLE = setOf("mute")
+    private val VOL_UNMUTE_SINGLE = setOf("unmute")
 
-    private val VOL_NUM_REGEX = Regex("^(?:set\\s+)?volume(?:\\s+to)?\\s+(\\d{1,3})(?:\\s*percent)?$")
-    private val BRIGHT_NUM_REGEX = Regex("^(?:set\\s+)?brightness(?:\\s+to)?\\s+(\\d{1,3})(?:\\s*percent)?$")
-    private val DOMAIN_REGEX = Regex("^[a-z0-9][a-z0-9\\-]{0,61}\\.(?:com|in|org|net|io|ai|app|dev|co|gov|edu|tv|me)(?:/\\S*)?$")
+    private val VOL_NUM_REGEX = Regex("^(?:set\\s+)?(?:the\\s+)?(?:media\\s+)?volume(?:\\s+to)?\\s+([a-z0-9 ]+?)(?:\\s*(?:percent|%))?$")
+    private val BRIGHT_NUM_REGEX = Regex("^(?:set\\s+)?(?:the\\s+)?(?:screen\\s+)?brightness(?:\\s+to)?\\s+([a-z0-9 ]+?)(?:\\s*(?:percent|%))?$")
+    private val DOMAIN_REGEX = Regex("^(?:https?://)?(?:www\\.)?[a-z0-9][a-z0-9\\-]{0,61}\\.(?:com|in|org|net|io|ai|app|dev|co|gov|edu|tv|me)(?:/\\S*)?$")
+    private val DIRECT_CALL_REGEX = Regex("^(?:call|dial)\\s+([+0-9][0-9\\s-]{4,16})$", RegexOption.IGNORE_CASE)
+    private val SEARCH_ON_APP_REGEX = Regex(
+        "^search\\s+(?:for\\s+)?(.+?)\\s+(?:on|in)\\s+(youtube music|yt music|youtube|yt|chrome|brave|play store|playstore|maps|google maps)$",
+        RegexOption.IGNORE_CASE
+    )
     private val COMPOUND_APP_SEARCH_REGEX = Regex(
         "^(?:open\\s+|launch\\s+)?([a-z0-9 +]+?)\\s+(?:and\\s+|aur\\s+)?(search for|search|type|write|find|route|directions)\\s+(.+)$",
         RegexOption.IGNORE_CASE
@@ -201,6 +210,27 @@ object HotDomReflex {
         "maps", "map", "google maps", "youtube", "yt", "youtube music", "yt music",
         "brave", "chrome", "google", "play store", "playstore", "whatsapp", "settings", "contacts", "gmail"
     )
+    private val WORD_PERCENT_MAP = mapOf(
+        "zero" to 0, "five" to 5, "ten" to 10, "fifteen" to 15, "twenty" to 20,
+        "twenty five" to 25, "thirty" to 30, "thirty five" to 35, "forty" to 40,
+        "forty five" to 45, "fifty" to 50, "sixty" to 60, "seventy" to 70,
+        "seventy five" to 75, "eighty" to 80, "ninety" to 90, "hundred" to 100,
+        "one hundred" to 100
+    )
+    private val BARE_DOM_BLOCKLIST = setOf(
+        "stop", "cancel", "abort", "undo", "wrong", "galat", "wait", "hold",
+        "hello", "hey", "okay", "yeah", "nope", "yes", "open", "close",
+        "launch", "start", "turn", "switch", "enable", "disable", "search",
+        "type", "write", "call", "dial", "scroll", "swipe", "volume",
+        "brightness", "torch", "flash", "wifi", "bluetooth", "settings"
+    )
+
+    private class IndexedDom(
+        val snap: FastAccessibilityActuator.DomSnapshot,
+        val labels: Array<Array<String>>
+    )
+
+    @Volatile private var indexedDomCache: IndexedDom? = null
 
     private val TYPE_PREFIXES_SUBMIT = listOf(
         "type and search ", "type and enter ", "type and send ", "type and go ",
@@ -221,20 +251,24 @@ object HotDomReflex {
         "touch on ", "touch the ", "touch ",
         "select the ", "select ",
         "hit the ", "hit ",
-        "क्लिक करो ", "क्लिक ", "टैप करो ", "टैप ", "दबाओ "
+        "open the ", "open ",
+        "go to the ", "go to ",
+        "show the ", "show ",
+        "क्लिक करो ", "क्लिक ", "टैप करो ", "टैप ", "दबाओ ", "खोलो "
     )
 
     private val TRAILING_SUFFIXES = listOf(
         " par click karo", " pe click karo", " ko click karo", " click karo", " click kardo",
         " par tap karo", " pe tap karo", " ko tap karo", " tap karo", " tap kardo",
         " par dabao", " pe dabao", " ko dabao", " dabao", " daba do", " daba",
+        " kholo", " खोलो",
         " पर क्लिक करो", " पे क्लिक करो", " को क्लिक करो", " क्लिक करो",
         " पर टैप करो", " पे टैप करो", " टैप करो",
         " पर दबाओ", " पे दबाओ", " को दबाओ", " दबाओ"
     )
 
     private val TRAILING_NOISE_WORDS = setOf(
-        "button", "icon", "option", "tab", "bar", "box", "field", "please", "karo", "kardo"
+        "button", "icon", "option", "tab", "bar", "box", "field", "folder", "category", "section", "please", "karo", "kardo"
     )
 
     private val STOP_TARGETS = setOf(
@@ -248,9 +282,11 @@ object HotDomReflex {
         if (norm.length < 4) return null
 
         var target: String? = null
+        var isOpenVerb = false
         for (prefix in LEADING_PREFIXES) {
             if (norm.startsWith(prefix)) {
                 target = norm.substring(prefix.length).trim()
+                isOpenVerb = prefix == "open the " || prefix == "open " || prefix == "खोलो "
                 break
             }
         }
@@ -258,6 +294,7 @@ object HotDomReflex {
             for (suffix in TRAILING_SUFFIXES) {
                 if (norm.endsWith(suffix)) {
                     target = norm.substring(0, norm.length - suffix.length).trim()
+                    isOpenVerb = suffix == " kholo" || suffix == " खोलो"
                     break
                 }
             }
@@ -268,6 +305,7 @@ object HotDomReflex {
         if (cleaned.isEmpty()) return null
         if (cleaned.length == 1 && !cleaned[0].isDigit()) return null
         if (STOP_TARGETS.contains(cleaned)) return null
+        if (isOpenVerb && CommandRegistry.installedAppLabels.containsKey(cleaned)) return null
         val words = cleaned.split(' ').filter { it.isNotEmpty() }
         if (words.isEmpty() || words.size > 5) return null
         return cleaned
@@ -286,12 +324,10 @@ object HotDomReflex {
 
         matchHardwareOrMedia(rawPhrase, norm, allowSingleWord = allowFuzzy)?.let { return it }
         matchNavOrScroll(norm, allowSingleWord = allowFuzzy)?.let { return it }
-
-        if (allowFuzzy) {
-            matchDirectTextAction(rawPhrase, norm, contextAppHint)?.let { return it }
-        }
+        matchDirectTextAction(rawPhrase, norm, contextAppHint, allowFuzzy)?.let { return it }
 
         match(rawPhrase, allowFuzzy)?.let { return ReflexAction.TapDom(it) }
+        matchBareDom(norm, allowFuzzy)?.let { return ReflexAction.TapDom(it) }
         return null
     }
 
@@ -324,6 +360,10 @@ object HotDomReflex {
             // Quick system controls
             POWER_MENU_EXACT.contains(norm) -> return ReflexAction.HardwareControl(SystemOp.GLOBAL_POWER_DIALOG, label = "Power Menu")
             DISMISS_SHADE_EXACT.contains(norm) -> return ReflexAction.HardwareControl(SystemOp.GLOBAL_DISMISS_SHADE, label = "Close Shade")
+            QUICK_SETTINGS_EXACT.contains(norm) -> return ReflexAction.HardwareControl(SystemOp.GLOBAL_QUICK_SETTINGS, label = "Quick Settings")
+            NOTIFICATIONS_EXACT.contains(norm) -> return ReflexAction.HardwareControl(SystemOp.GLOBAL_NOTIFICATIONS, label = "Notifications")
+            allowSingleWord && VOL_MUTE_SINGLE.contains(norm) -> return ReflexAction.HardwareControl(SystemOp.VOLUME_MUTE, label = "Volume Mute")
+            allowSingleWord && VOL_UNMUTE_SINGLE.contains(norm) -> return ReflexAction.HardwareControl(SystemOp.VOLUME_UNMUTE, label = "Volume Unmute")
 
             // Clipboard & editing reflex
             CLIP_PASTE_MULTI.contains(norm) || (allowSingleWord && CLIP_PASTE_SINGLE.contains(norm)) ->
@@ -335,30 +375,48 @@ object HotDomReflex {
             BACKSPACE_EXACT.contains(norm) && allowSingleWord -> return ReflexAction.Backspace
         }
 
-        // Exact numeric percentage volume/brightness ("volume 70", "set brightness 30")
-        if (allowSingleWord) {
+        val hasExplicitPct = norm.endsWith("percent") || rawPhrase.trim().endsWith("%")
+        if (allowSingleWord || hasExplicitPct) {
             VOL_NUM_REGEX.matchEntire(norm)?.let { m ->
-                val pct = (m.groupValues[1].toIntOrNull() ?: 50).coerceIn(0, 100)
-                return ReflexAction.HardwareControl(SystemOp.VOLUME_SET, value = pct.toString(), label = "Volume $pct%")
+                parsePercentToken(m.groupValues[1])?.let { pct ->
+                    return ReflexAction.HardwareControl(SystemOp.VOLUME_SET, value = pct.coerceIn(0, 100).toString(), label = "Volume $pct%")
+                }
             }
             BRIGHT_NUM_REGEX.matchEntire(norm)?.let { m ->
-                val pct = (m.groupValues[1].toIntOrNull() ?: 50).coerceIn(5, 100)
-                return ReflexAction.HardwareControl(SystemOp.BRIGHTNESS_SET, value = pct.toString(), label = "Brightness $pct%")
+                parsePercentToken(m.groupValues[1])?.let { pct ->
+                    return ReflexAction.HardwareControl(SystemOp.BRIGHTNESS_SET, value = pct.coerceIn(5, 100).toString(), label = "Brightness $pct%")
+                }
             }
+        }
 
-            // Direct bare-metal URL open ("open chatgpt.com", "go to github.com")
-            val rawLow = rawPhrase.trim().lowercase(Locale.US)
-            val urlTail = when {
-                rawLow.startsWith("open ") -> rawLow.substring(5).trim()
-                rawLow.startsWith("go to ") -> rawLow.substring(6).trim()
-                rawLow.startsWith("visit ") -> rawLow.substring(6).trim()
-                else -> ""
-            }
-            if (urlTail.isNotEmpty() && !urlTail.contains(' ') && DOMAIN_REGEX.matches(urlTail)) {
-                return ReflexAction.HardwareControl(SystemOp.OPEN_URL, target = urlTail, label = "Open $urlTail")
+        // Direct bare-metal URL open ("open chatgpt.com", "go to github.com")
+        val rawLow = rawPhrase.trim().lowercase(Locale.US)
+        val urlTail = when {
+            rawLow.startsWith("open ") -> rawLow.substring(5).trim()
+            rawLow.startsWith("go to ") -> rawLow.substring(6).trim()
+            rawLow.startsWith("visit ") -> rawLow.substring(6).trim()
+            rawLow.startsWith("browse ") -> rawLow.substring(7).trim()
+            else -> ""
+        }
+        if (urlTail.isNotEmpty() && !urlTail.contains(' ') && DOMAIN_REGEX.matches(urlTail)) {
+            return ReflexAction.HardwareControl(SystemOp.OPEN_URL, target = urlTail, label = "Open $urlTail")
+        }
+
+        if (allowSingleWord) {
+            DIRECT_CALL_REGEX.matchEntire(rawPhrase.trim())?.let { m ->
+                val num = m.groupValues[1].filter { it.isDigit() || it == '+' }
+                if (num.length >= 3) {
+                    return ReflexAction.HardwareControl(SystemOp.DIRECT_CALL, target = num, label = "Call $num")
+                }
             }
         }
         return null
+    }
+
+    private fun parsePercentToken(raw: String): Int? {
+        val clean = raw.trim().lowercase(Locale.US).replace(Regex("\\s+"), " ")
+        clean.toIntOrNull()?.let { return it.takeIf { v -> v in 0..100 } }
+        return WORD_PERCENT_MAP[clean]
     }
 
     private fun matchNavOrScroll(norm: String, allowSingleWord: Boolean): ReflexAction? {
@@ -382,7 +440,12 @@ object HotDomReflex {
         return null
     }
 
-    private fun matchDirectTextAction(rawPhrase: String, norm: String, contextAppHint: String): ReflexAction? {
+    private fun matchDirectTextAction(
+        rawPhrase: String,
+        norm: String,
+        contextAppHint: String,
+        allowFuzzy: Boolean
+    ): ReflexAction? {
         if (ENTER_EXACT.contains(norm) && FastAccessibilityActuator.hasEditableFieldFast()) {
             return ReflexAction.PressEnter
         }
@@ -392,6 +455,22 @@ object HotDomReflex {
 
         val trimmedRaw = rawPhrase.trim()
         val lowRaw = trimmedRaw.lowercase(Locale.US)
+
+        // 0) Direct "search <query> on/in <app>" (e.g. "search lofi on youtube", "search weather in chrome")
+        SEARCH_ON_APP_REGEX.matchEntire(trimmedRaw)?.let { m ->
+            val q = m.groupValues[1].trim()
+            val appPart = m.groupValues[2].trim().lowercase(Locale.US)
+            if (q.length >= 2) {
+                Log.i(TAG, "HOT-SEARCH-ON-APP app='$appPart' q='$q'")
+                return ReflexAction.WriteOrSearch(
+                    appHint = appPart,
+                    text = q,
+                    isSearch = true,
+                    submit = true,
+                    label = "${appPart.replaceFirstChar { it.uppercaseChar() }}: ${q.take(22)}"
+                )
+            }
+        }
 
         // 1) Compound "<open> <app> search/type <query>" (e.g. "open maps search ranchi to chaibasa")
         COMPOUND_APP_SEARCH_REGEX.matchEntire(trimmedRaw)?.let { m ->
@@ -475,7 +554,7 @@ object HotDomReflex {
                 break
             }
         }
-        if (cleanText.isEmpty()) return null
+        if (cleanText.isEmpty() || (!allowFuzzy && cleanText.length < 2)) return null
 
         Log.i(TAG, "HOT-WRITE-CACHE appHint='$contextAppHint' search=$isSearch text='$cleanText' submit=$submit")
         return ReflexAction.WriteOrSearch(
@@ -494,36 +573,86 @@ object HotDomReflex {
      */
     fun match(rawPhrase: String, allowFuzzy: Boolean): Match? {
         val query = extractTargetQuery(rawPhrase) ?: return null
-        val snap = FastAccessibilityActuator.getHotDomFast(maxAgeMs = 850L, maxElements = 120)
+        return matchQueryInHotDom(query, allowFuzzy, requireInteractive = !allowFuzzy, minScoreOverride = null)
+    }
+
+    private fun matchBareDom(norm: String, allowFuzzy: Boolean): Match? {
+        if (norm.length < 4 || BARE_DOM_BLOCKLIST.contains(norm) || STOP_TARGETS.contains(norm)) return null
+        if (CommandRegistry.installedAppLabels.containsKey(norm)) return null
+        val words = norm.split(' ').filter { it.isNotEmpty() }
+        if (words.isEmpty() || words.size > 3) return null
+        if (BARE_DOM_BLOCKLIST.contains(words[0])) return null
+        val minScore = if (allowFuzzy && words.size >= 2) 96 else 112
+        return matchQueryInHotDom(norm, allowFuzzy = allowFuzzy && words.size >= 2, requireInteractive = true, minScoreOverride = minScore)
+    }
+
+    private fun matchQueryInHotDom(
+        query: String,
+        allowFuzzy: Boolean,
+        requireInteractive: Boolean,
+        minScoreOverride: Int?
+    ): Match? {
+        val snap = FastAccessibilityActuator.getHotDomFast(
+            maxAgeMs = if (allowFuzzy) 750L else 1800L,
+            maxElements = 120,
+            buildDump = false
+        )
         if (snap.elements.isEmpty()) return null
 
+        val indexed = getOrBuildIndexedDom(snap)
         val qWords = query.split(' ').filter { it.isNotEmpty() }
-        val minScore = if (allowFuzzy) 78 else 100
+        val aliases = symbolAliases(query)
+        val minScore = minScoreOverride ?: if (allowFuzzy) 78 else 100
 
         var bestEl: FastAccessibilityActuator.DomElement? = null
         var bestLabel = ""
         var bestScore = -1
 
-        for (el in snap.elements) {
-            val interactiveBonus = if (el.clickable || el.editable) 12 else 0
-            val candidates = collectElementLabels(el)
+        for (i in snap.elements.indices) {
+            val el = snap.elements[i]
+            val interactive = el.clickable || el.editable
+            if (requireInteractive && !interactive) continue
+            val interactiveBonus = if (interactive) 12 else 0
+            val candidates = indexed.labels[i]
             for (cand in candidates) {
-                val base = scoreCandidate(query, qWords, cand, allowFuzzy)
+                val base = scoreCandidate(query, qWords, aliases, cand, allowFuzzy)
                 if (base <= 0) continue
                 val total = base + interactiveBonus
                 if (total > bestScore) {
                     bestScore = total
                     bestEl = el
                     bestLabel = cand
+                    if (total >= 112) break
                 }
             }
+            if (bestScore >= 112) break
         }
 
         val hit = bestEl ?: return null
         if (bestScore < minScore) return null
-        if (!allowFuzzy && !(hit.clickable || hit.editable)) return null
         Log.i(TAG, "HOT-DOM MATCH score=$bestScore q='$query' -> #${hit.index} '${hit.shortCode}' @(${hit.cx},${hit.cy})")
         return Match(hit, query, bestLabel, bestScore)
+    }
+
+    private fun getOrBuildIndexedDom(snap: FastAccessibilityActuator.DomSnapshot): IndexedDom {
+        val cur = indexedDomCache
+        if (cur != null && cur.snap === snap) return cur
+        val table = Array(snap.elements.size) { idx -> collectElementLabels(snap.elements[idx]) }
+        val built = IndexedDom(snap, table)
+        indexedDomCache = built
+        return built
+    }
+
+    private fun symbolAliases(q: String): List<String> = when (q) {
+        "plus", "add" -> listOf("+", "plus")
+        "minus", "subtract" -> listOf("−", "-", "minus")
+        "multiply", "times" -> listOf("×", "*", "multiply")
+        "divide", "divided" -> listOf("÷", "/", "divide")
+        "equals", "equal" -> listOf("=", "equals")
+        "point", "dot" -> listOf(".", "point")
+        "percent" -> listOf("%", "percent")
+        "clear", "ac" -> listOf("ac", "c", "clear")
+        else -> emptyList()
     }
 
     private fun stripNoiseTail(raw: String): String {
@@ -534,10 +663,14 @@ object HotDomReflex {
         return parts.joinToString(" ").trim()
     }
 
-    private fun collectElementLabels(el: FastAccessibilityActuator.DomElement): List<String> {
-        val out = ArrayList<String>(4)
+    private fun collectElementLabels(el: FastAccessibilityActuator.DomElement): Array<String> {
+        val out = ArrayList<String>(5)
         fun addNorm(s: String) {
             if (s.isBlank()) return
+            val rawTrim = s.trim().lowercase(Locale.US)
+            if (rawTrim.length == 1 && !rawTrim[0].isLetterOrDigit() && !out.contains(rawTrim)) {
+                out.add(rawTrim)
+            }
             val n = TwoStepVoiceMatcher.normalizeSpoken(s)
             if (n.isNotEmpty() && !out.contains(n)) out.add(n)
         }
@@ -545,7 +678,7 @@ object HotDomReflex {
         addNorm(el.contentDesc)
         addNorm(el.hintText)
         addNorm(humanizeCodeName(el.shortCode))
-        return out
+        return out.toTypedArray()
     }
 
     private fun humanizeCodeName(raw: String): String {
@@ -571,8 +704,15 @@ object HotDomReflex {
         return sb.toString().trim()
     }
 
-    private fun scoreCandidate(query: String, qWords: List<String>, cand: String, allowFuzzy: Boolean): Int {
+    private fun scoreCandidate(
+        query: String,
+        qWords: List<String>,
+        aliases: List<String>,
+        cand: String,
+        allowFuzzy: Boolean
+    ): Int {
         if (cand == query) return 100
+        if (aliases.isNotEmpty() && aliases.any { it == cand }) return 98
         if (!allowFuzzy) {
             // On live streaming partials, also allow exact match when element label has a single trailing noun like "search button"
             if (cand.startsWith("$query ") && cand.length <= query.length + 10) return 92

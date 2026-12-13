@@ -46,7 +46,7 @@ object GeminiLearnerService {
         "gemini-3.5-flash-lite",
         "gemini-2.5-flash-lite"
     )
-    private const val COOLDOWN_MS = 900L
+    private const val COOLDOWN_MS = 150L
     private const val MAX_AUTO_REST_TURNS = 5
     private const val AUTO_COMMIT_DELAY_MS = 4000L
     private const val ROLLBACK_WINDOW_MS = 12_000L
@@ -175,6 +175,8 @@ object GeminiLearnerService {
     }
 
     private fun speak(text: String, allowDuringLiveInit: Boolean = false): Boolean {
+        val mute = true // never speak
+        if (mute) return false
         if (!allowDuringLiveInit && GeminiLiveVoiceSession.isActive) return false
         val clean = text.trim()
         if (clean.isEmpty()) return false
@@ -297,6 +299,15 @@ object GeminiLearnerService {
         GeminiLiveVoiceSession.start(appCtx, key, clean, unmatchedTail, alreadyAnnouncedLocally = false)
     }
 
+    /** Every command is a fresh task: preempt whatever is running, reuse the hot socket. */
+    fun runTask(ctx: Context, phrase: String) {
+        val clean = TwoStepVoiceMatcher.normalizeSpoken(phrase)
+        if (activeSession != null || GeminiLiveVoiceSession.isActive) cancelSession()
+        if (clean == "stop" || clean == "cancel") return
+        lastTriggerAtMs = 0L
+        startTeachSessionFromUnmatched(ctx, clean)
+    }
+
     fun canRollbackRecentAutoCommit(): Boolean {
         val ids = lastAutoCommittedIds
         if (ids.isEmpty()) return false
@@ -304,11 +315,8 @@ object GeminiLearnerService {
     }
 
     private fun scheduleAutoCommit() {
+        // No-save mode: never auto-commit, never cut a running chain
         mainHandler.removeCallbacks(autoCommitRunnable)
-        if (suppressAutoCommit) return
-        val s = activeSession ?: return
-        if (s.recordedSteps.isEmpty() && s.candidateDirect == null) return
-        mainHandler.postDelayed(autoCommitRunnable, AUTO_COMMIT_DELAY_MS)
     }
 
     fun startForcedBenchmarkTask(ctx: Context, taskPhrase: String): Boolean {
@@ -611,7 +619,7 @@ object GeminiLearnerService {
             }
         }
         s.recordedSteps.add(step)
-        lastStatus = "Recorded ${step.summary()} (${s.recordedSteps.size} steps) · auto-save in 4s"
+        lastStatus = "Did ${step.summary()} (${s.recordedSteps.size} steps)"
         scheduleAutoCommit()
         notifyAllListeners(isBusy = false)
     }
@@ -683,7 +691,7 @@ object GeminiLearnerService {
             for (turn in 1..MAX_AUTO_REST_TURNS) {
                 if (activeSession !== session) return
                 val dom = FastAccessibilityActuator.scrapeFullDom(maxElements = 240, publishToOverlay = true)
-                delay(70L)
+                delay(15L)
                 val shotB64 = FastAccessibilityActuator.captureScreenshotBase64(maxSide = 720, quality = 60)
                 val apps = CommandRegistry.installedAppLabels.entries.take(65)
                     .joinToString(", ") { "${it.key}=${it.value}" }
@@ -735,16 +743,13 @@ object GeminiLearnerService {
                 if (st == "failed" || added == 0) {
                     break
                 }
-                delay(240L)
+                delay(40L)
             }
 
             if (activeSession !== session) return
             if (completed) {
                 val doneMsg = lastReason.ifBlank { "हो गया! क्या \"${session.triggerName}\" सही से हुआ? हाँ बोलिए तो सेव कर दूं।" }
-                val autoSaved = onAutoAttemptResult(true, doneMsg, fromLive = false)
-                if (!autoSaved) {
-                    speak("हो गया! क्या यह सही से हुआ है? हाँ बोलिए तो परमानेंट सेव कर दूं।")
-                }
+                onAutoAttemptResult(true, "Done", fromLive = false)
             } else {
                 val failMsg = lastReason.ifBlank { "\"${session.triggerName}\" पूरा नहीं हो पाया। प्लीज गाइड कीजिए कैसे करना है।" }
                 onAutoAttemptResult(false, failMsg, fromLive = false)
@@ -764,6 +769,7 @@ object GeminiLearnerService {
     fun onGuidedSpokenText(ctx: Context, spokenText: String) {
         val appCtx = ctx.applicationContext
         val session = activeSession ?: return
+        if (suppressAutoCommit) return
         val raw = spokenText.trim()
         val low = TwoStepVoiceMatcher.normalizeSpoken(raw)
         if (low.isEmpty()) return
@@ -1252,16 +1258,13 @@ object GeminiLearnerService {
             } else {
                 MacroStep.fromJson(stObj) ?: continue
             }
-            val ok = runCatching { FastAccessibilityActuator.executeStep(step, waitBudgetMs = 1400L) }.getOrDefault(false)
+            val ok = runCatching { FastAccessibilityActuator.executeStep(step, waitBudgetMs = 400L) }.getOrDefault(false)
             Log.i(TAG, "EXEC ${step.summary()} -> ok=$ok")
             if (ok) {
                 session.recordedSteps.add(step)
                 added++
                 if (step is MacroStep.OpenApp) {
-                    FastAccessibilityActuator.waitForAppWindow(step.packageName.ifBlank { step.appLabel }, timeoutMs = 1500L)
-                    delay(180L)
-                } else {
-                    delay(140L)
+                    FastAccessibilityActuator.waitForAppWindow(step.packageName.ifBlank { step.appLabel }, timeoutMs = 550L)
                 }
             }
         }

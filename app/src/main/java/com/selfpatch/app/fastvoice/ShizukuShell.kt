@@ -10,6 +10,7 @@ internal object ShizukuShell {
     private val lock = Any()
     @Volatile private var proc: java.lang.Process? = null
     @Volatile private var writer: BufferedWriter? = null
+    @Volatile private var animZeroed = false
 
     fun isReady(): Boolean = runCatching {
         Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
@@ -61,6 +62,14 @@ internal object ShizukuShell {
             val w = BufferedWriter(OutputStreamWriter(p.outputStream, Charsets.UTF_8))
             proc = p
             writer = w
+            if (!animZeroed) {
+                animZeroed = true
+                runCatching {
+                    w.write("settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0; settings put secure remove_animations 1; settings put system haptic_feedback_enabled 0")
+                    w.newLine()
+                    w.flush()
+                }
+            }
             w
         }.getOrNull()
     }

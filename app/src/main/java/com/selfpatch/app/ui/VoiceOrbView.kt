@@ -139,25 +139,14 @@ class VoiceOrbView(context: Context) : View(context) {
 
     fun triggerPulse() {
         rippleAnim?.cancel()
-        rippleAnim = ValueAnimator.ofFloat(0.01f, 1f).apply {
-            duration = 550L
-            interpolator = DecelerateInterpolator()
-            addUpdateListener {
-                rippleProgress = it.animatedValue as Float
-                invalidate()
-            }
-            start()
-        }
+        rippleAnim = null
+        rippleProgress = 0f
     }
 
     private fun syncAnimLifecycle() {
-        val shouldRun = isAttachedToWindow && visibility == VISIBLE && windowVisibility == VISIBLE
-        if (shouldRun) {
-            if (!breathAnim.isStarted) breathAnim.start()
-            else if (breathAnim.isPaused) breathAnim.resume()
-        } else {
-            if (breathAnim.isRunning) breathAnim.pause()
-        }
+        if (breathAnim.isRunning) breathAnim.cancel()
+        rippleAnim?.cancel()
+        rippleAnim = null
     }
 
     override fun onAttachedToWindow() {

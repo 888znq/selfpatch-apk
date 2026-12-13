@@ -92,6 +92,7 @@ object TeachOverlayController {
     }
 
     fun flashFastestTask(taskName: String, detail: String = "") {
+        if (flashOverlayView == null) return
         val cleanName = taskName.trim().ifBlank { "Saved Task" }
         val sub = detail.ifBlank { cleanName }
         mainHandler.post {
@@ -106,6 +107,7 @@ object TeachOverlayController {
     }
 
     fun flashGeminiPerforming(actionLabel: String, detail: String = "") {
+        if (flashOverlayView == null) return
         val cleanAction = actionLabel.trim().ifBlank { "Executing" }
         val sub = if (detail.isNotBlank()) "$cleanAction · $detail" else cleanAction
         mainHandler.post {
@@ -120,6 +122,7 @@ object TeachOverlayController {
     }
 
     fun flashTapAt(x: Float, y: Float, label: String = "") {
+        if (flashOverlayView == null) return
         val actor = if (geminiActive || GeminiLearnerService.isSessionActive() || GeminiLiveVoiceSession.isActive) {
             "GEMINI TAP"
         } else {
@@ -141,6 +144,7 @@ object TeachOverlayController {
     }
 
     fun flashFailed(taskName: String, reason: String) {
+        if (flashOverlayView == null) return
         mainHandler.post {
             flashOverlayView?.showEventFlash(
                 accentColor = RED,
@@ -153,6 +157,7 @@ object TeachOverlayController {
     }
 
     fun flashRollback(taskName: String, detail: String = "Guide next tap by voice") {
+        if (flashOverlayView == null) return
         val clean = taskName.trim().ifBlank { "Task" }
         mainHandler.post {
             flashOverlayView?.showEventFlash(
@@ -251,15 +256,14 @@ object TeachOverlayController {
 
         val dot = StaticStatusDotView(hostCtx, dp)
         runCatching {
-            wm.addView(flashLayer, flashParams)
             wm.addView(dot, dotParams)
             windowManager = wm
-            flashOverlayView = flashLayer
+            flashOverlayView = null
             dotView = dot
             usingA11yOverlay = (overlayType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
             isAttached = true
             isDomLayerVisible = false
-            Log.i(TAG, "Full-screen color flash + status dot overlay attached (a11y=$usingA11yOverlay)")
+            Log.i(TAG, "Status dot overlay attached; event flash animations removed (a11y=$usingA11yOverlay)")
         }.onFailure { err ->
             runCatching { wm.removeViewImmediate(flashLayer) }
             runCatching { wm.removeViewImmediate(dot) }

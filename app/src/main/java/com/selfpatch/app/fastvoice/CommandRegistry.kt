@@ -527,7 +527,7 @@ object CommandRegistry {
     private fun loadFromDisk(ctx: Context) {
         val file = File(ctx.filesDir, STORAGE_FILE)
         if (!file.exists()) {
-            val seeded = HotSnapshot(defaultSeedCommands(), emptyList(), Config())
+            val seeded = HotSnapshot(emptyList(), emptyList(), Config())
             snapshotRef.set(seeded)
             persistAtomic(seeded)
             Log.i(TAG, "Seeded ${seeded.commands.size} default pre-warmed commands")
@@ -562,11 +562,13 @@ object CommandRegistry {
                 fastestModeEnabled = true
             )
 
-            snapshotRef.set(HotSnapshot(cmds, noise, cfg))
-            Log.i(TAG, "Loaded HotCache: ${cmds.size} commands, ${noise.size} noise vecs, thresh=${cfg.matchThreshold}")
+            val wiped = HotSnapshot(emptyList(), emptyList(), cfg)
+            snapshotRef.set(wiped)
+            persistAtomic(wiped)
+            Log.i(TAG, "NO-SAVE: wiped ${cmds.size} saved commands, ${noise.size} noise vecs")
         }.onFailure { err ->
             Log.e(TAG, "Failed reading registry, using defaults: ${err.message}")
-            snapshotRef.set(HotSnapshot(defaultSeedCommands(), emptyList(), Config()))
+            snapshotRef.set(HotSnapshot(emptyList(), emptyList(), Config()))
         }
     }
 

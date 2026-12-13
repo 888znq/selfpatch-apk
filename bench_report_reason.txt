@@ -1,0 +1,28 @@
+==== BENCH REPORT 2026-12-13 08:18:30 ====
+device=moto g85 5G sdk=36 a11y=true
+3/3 ran ┬╖ 3 saved ┬╖ avgTTFT=970ms p50=616ms p95=1700ms avgTotal=7242ms timeouts=0
+
+[PASS] R01_REASON_TIP_SPLIT
+  hops=2 calls=4 steps=3 endPkg=jp.cocoamix.android.notewidget
+  gemini=3057ms (92%) exec=214ms (71ms/step) settle=22ms total=6064ms ttft=595ms
+  hotReplay=56ms/3steps (18ms/step) ok=true gemini_calls=0 saved=true
+  ops: O:com.google.android.calculator | E:digit_2;E:digit_4;E:digit_8;E:digit_0;E:op_mul;E:digit_1;E:digit_5;E:op_pct;E:op_add;E:digit_2;E:digit_4;E:digit_8;E:digit_0;E:eq;E:op_div;E:digit_4;E:eq;O:com.notes.notepad | H | O:jp.cocoamix.android.notewidget
+
+[PASS] R02_REASON_BATTERY_IF
+  hops=1 calls=3 steps=5 endPkg=com.teslacoilsw.launcher
+  gemini=352ms (81%) exec=81ms (16ms/step) settle=0ms total=3464ms ttft=616ms
+  hotReplay=432ms/5steps (86ms/step) ok=true gemini_calls=0 saved=true
+  ops: K:WIFI_ON;O:com.android.settings | E:Battery | H;K:VOLUME_SET|music|35
+
+[FAIL] R03_REASON_MEGA_CHAIN
+  hops=4 calls=6 steps=11 endPkg=com.google.android.googlequicksearchbox
+  gemini=3727ms (44%) exec=4637ms (421ms/step) settle=59ms total=12198ms ttft=1700ms
+  hotReplay=287ms/10steps (28ms/step) ok=true gemini_calls=0 saved=true
+  issues: EXEC_SLOW
+  ops: Q:youtube|lofi;H;M:ranchi to jamshedpur;H;O:com.google.android.calculator | O:com.google.android.calculator;E:digit_2;E:digit_4;E:digit_0;E:digit_0;E:op_mul;E:digit_1;E:digit_8;E:op_pct;E:eq;O:com.google.android.keep;E:New note;I0:432 | O:com.google.android.keep;E:New note;I0:432 | H;K:TORCH_ON;K:VOLUME_SET|music|25 | O:com.google.android.googlequicksearchbox;E:Search;I0:432 | O:com.google.android.apps.googleassistant;I0:create a note 432
+
+---- TOTAL ----
+cases passed: 2/3
+hops=7 gemini=7136ms (58%) exec=4932ms settle=81ms hotReplay=775ms (0 gemini calls)
+LOCAL EXECUTION: NOT BARE-METAL (see EXEC_SLOW / REPLAY_SLOW above)
+Gemini time is the reasoning round-trip only; settle is the UI wait, not compute; exec includes app-launch waits.

@@ -1,0 +1,61 @@
+==== BENCH REPORT 2026-12-13 08:13:57 ====
+device=moto g85 5G sdk=36 a11y=true
+7/8 ran ┬╖ 7 saved ┬╖ avgTTFT=1165ms p50=1036ms p95=2749ms avgTotal=4101ms timeouts=0
+
+[PASS] L01_SETUP_CHAIN_6
+  hops=0 calls=1 steps=6 endPkg=com.android.settings
+  gemini=0ms (0%) exec=0ms (0ms/step) settle=0ms total=2808ms ttft=1463ms
+  hotReplay=308ms/6steps (51ms/step) ok=true gemini_calls=0 saved=true
+  ops: K:TORCH_ON;K:VOLUME_SET|music|40;K:BRIGHTNESS_SET||50;K:WIFI_ON;O:com.android.settings;E:battery
+
+[FAIL] L02_CALC_CHAIN_8
+  hops=1 calls=3 steps=16 endPkg=com.android.systemui
+  gemini=405ms (44%) exec=507ms (31ms/step) settle=0ms total=3313ms ttft=1036ms
+  hotReplay=493ms/15steps (32ms/step) ok=true gemini_calls=0 saved=true
+  issues: END_ON_SYSTEMUI
+  ops: O:com.google.android.calculator | O:com.google.android.calculator;E:1;E:2;E:plus;E:8;E:equals;E:multiply;E:5;E:equals;E:minus;E:2;E:0;E:equals | E:equals;K:GLOBAL_SCREENSHOT
+
+[PASS] L03_CLOCK_TIMER_6
+  hops=2 calls=4 steps=7 endPkg=com.teslacoilsw.launcher
+  gemini=1118ms (58%) exec=623ms (89ms/step) settle=185ms total=4103ms ttft=607ms
+  hotReplay=1243ms/7steps (177ms/step) ok=true gemini_calls=0 saved=true
+  ops: K:VOLUME_SET|music|30;O:com.google.android.deskclock;E:timer | T:15 | T:13;T:17 | H
+
+[PASS] L04_CROSS_APP_7
+  hops=0 calls=1 steps=5 endPkg=com.teslacoilsw.launcher
+  gemini=0ms (0%) exec=0ms (0ms/step) settle=0ms total=2402ms ttft=1024ms
+  hotReplay=111ms/5steps (22ms/step) ok=true gemini_calls=0 saved=true
+  ops: Q:youtube|lofi;H;M:ranchi to jamshedpur;H;Q:chrome|weather in ranchi
+
+[FAIL] L05_SETTINGS_DEEP_7
+  hops=4 calls=6 steps=10 endPkg=com.android.settings
+  gemini=2620ms (52%) exec=1812ms (181ms/step) settle=592ms total=9236ms ttft=1231ms
+  hotReplay=444ms/5steps (88ms/step) ok=true gemini_calls=0 saved=true
+  issues: LOOP x1, EXEC_SLOW
+  ops: O:com.android.settings;E:display | B | B | S:d | O:com.android.settings;E:Display;E:Dark theme;T:on | B;E:sound;B;E:battery;H
+
+[FAIL] L06_FILES_TOUR_6
+  hops=0 calls=0 steps=0 endPkg=android
+  gemini=0ms (0%) exec=0ms (-1ms/step) settle=0ms total=5419ms ttft=-1ms
+  hotReplay=0ms/0steps (-1ms/step) ok=false gemini_calls=0 saved=false
+  issues: NO_STEPS, EXEC_SLOW
+  ops: (none)
+
+[FAIL] L07_PURE_SYSTEM_6
+  hops=0 calls=1 steps=6 endPkg=com.android.systemui
+  gemini=0ms (0%) exec=0ms (0ms/step) settle=0ms total=1410ms ttft=50ms
+  hotReplay=65ms/6steps (10ms/step) ok=true gemini_calls=0 saved=true
+  issues: END_ON_SYSTEMUI
+  ops: K:TORCH_ON;K:WIFI_ON;K:BRIGHTNESS_SET||20;K:VOLUME_SET|music|20;K:GLOBAL_SCREENSHOT;K:TORCH_OFF
+
+[PASS] L08_APPS_TOUR_8
+  hops=0 calls=1 steps=3 endPkg=com.teslacoilsw.launcher
+  gemini=0ms (0%) exec=0ms (0ms/step) settle=0ms total=4124ms ttft=2749ms
+  hotReplay=111ms/3steps (37ms/step) ok=true gemini_calls=0 saved=true
+  ops: Q:play|whatsapp;H;O:com.google.android.gm;E:compose;B;O:com.google.android.calendar;E:create new event;H
+
+---- TOTAL ----
+cases passed: 4/8
+hops=7 gemini=4143ms (52%) exec=2942ms settle=777ms hotReplay=2775ms (0 gemini calls)
+LOCAL EXECUTION: NOT BARE-METAL (see EXEC_SLOW / REPLAY_SLOW above)
+Gemini time is the reasoning round-trip only; settle is the UI wait, not compute; exec includes app-launch waits.
