@@ -3,9 +3,10 @@ package com.selfpatch.app
 import android.accessibilityservice.AccessibilityService
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import com.selfpatch.app.automation.AutomationSessionManager
+import com.selfpatch.app.automation.UiStateIndexer
 import com.selfpatch.app.context.DeviceTelemetryStore
 import com.selfpatch.app.context.LiveDomIndex
-import com.selfpatch.app.context.LocalOcrEngine
 import com.selfpatch.app.fastvoice.CommandRegistry
 import com.selfpatch.app.fastvoice.FastAccessibilityActuator
 import com.selfpatch.app.fastvoice.FastVoiceService
@@ -26,24 +27,24 @@ class MyAccessibilityService : AccessibilityService() {
         isRunning = true
         val warmCtx = applicationContext
         DeviceTelemetryStore.init(warmCtx)
-        LiveDomIndex.onServiceConnected(this)
-        LocalOcrEngine.warmUpAsync()
+        AutomationSessionManager.initApp(warmCtx)
+        com.selfpatch.app.automation.HeadlessAutomationReceiver.register(warmCtx)
         Thread({ CommandRegistry.init(warmCtx) }, "SelfPatchWarm").start()
-        TeachOverlayController.attach(this)
-        Log.i(TAG, "AccessibilityService connected -> starting unified voice + always-visible overlay")
+        Log.i(TAG, "AccessibilityService connected -> headless zero-OCR zero-overlay mode (IDLE)")
         FastVoiceService.startSafely(this)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString()
         if (!pkg.isNullOrBlank()) lastPackage = pkg
+
+        // Zero continuous background drain: ignore all Accessibility IPC when IDLE
+        if (!AutomationSessionManager.isArmed()) return
+
         DeviceTelemetryStore.onAccessibilityEvent(event)
-        // Suppress background DOM Binder scrapes during live batch replay to prevent IPC contention
         if (!FastAccessibilityActuator.isBatchRunning) {
+            UiStateIndexer.onAccessibilityEvent(this, event)
             LiveDomIndex.onAccessibilityEvent(this, event)
-            if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                FastAccessibilityActuator.warmHotDomAsync(force = false)
-            }
         }
     }
 
@@ -53,6 +54,8 @@ class MyAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        com.selfpatch.app.automation.HeadlessAutomationReceiver.unregister(applicationContext)
+        AutomationSessionManager.disarm(applicationContext, "service_destroyed", flushToFirebase = false)
         LiveDomIndex.onServiceDisconnected()
         TeachOverlayController.onAccessibilityDisconnected()
         if (instance === this) instance = null

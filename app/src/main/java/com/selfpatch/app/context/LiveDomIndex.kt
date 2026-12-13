@@ -9,8 +9,11 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.selfpatch.app.MyAccessibilityService
+import com.selfpatch.app.automation.AutomationSessionManager
+import com.selfpatch.app.automation.UiStateIndexer
 import com.selfpatch.app.context.fb.UiFlags
 import com.selfpatch.app.fastvoice.FastAccessibilityActuator
+import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -118,8 +121,8 @@ object LiveDomIndex {
     private val scrapeScheduled = AtomicBoolean(false)
     @Volatile private var lastScheduleMs = 0L
 
-    fun onServiceConnected(svc: AccessibilityService) {
-        scheduleScrape(svc, force = true)
+    fun onServiceConnected(@Suppress("UNUSED_PARAMETER") svc: AccessibilityService) {
+        // Task-scoped: stay zero-overhead IDLE until AutomationSessionManager arms a session
     }
 
     fun onServiceDisconnected() {
@@ -133,7 +136,7 @@ object LiveDomIndex {
     fun cachedPackageCount(): Int = pkgHotCache.size
 
     fun onAccessibilityEvent(svc: AccessibilityService, event: AccessibilityEvent?) {
-        if (event == null) return
+        if (event == null || !AutomationSessionManager.isArmed()) return
         val type = event.eventType
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             type == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
@@ -214,6 +217,8 @@ object LiveDomIndex {
         var selStart = -1
         var selEnd = -1
 
+        val obtainedNodes = IdentityHashMap<AccessibilityNodeInfo, Boolean>(256)
+        try {
         val occluders = ArrayList<Rect>(4)
         val rawWindows = ArrayList<Triple<AccessibilityNodeInfo, Int, Int>>(6) // root, zLayer, winType
         var detectedAppPkg = ""
@@ -236,6 +241,7 @@ object LiveDomIndex {
                     }
                     if (wType == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
                     val r = w.root ?: continue
+                    obtainedNodes[r] = true
                     val wPkg = r.packageName?.toString().orEmpty()
                     if (wPkg == SYSTEMUI_PKG) {
                         w.getBoundsInScreen(winRect)
@@ -249,7 +255,7 @@ object LiveDomIndex {
                 }
             }
         }
-        val activeRoot = if (rawWindows.isEmpty()) FastAccessibilityActuator.foregroundRoot(svc) else null
+        val activeRoot = if (rawWindows.isEmpty()) FastAccessibilityActuator.foregroundRoot(svc)?.also { obtainedNodes[it] = true } else null
         val activePkg = detectedAppPkg
             .ifBlank { activeRoot?.packageName?.toString().orEmpty() }
             .ifBlank { rawWindows.firstOrNull()?.first?.packageName?.toString().orEmpty() }
@@ -465,7 +471,10 @@ object LiveDomIndex {
                 }
 
                 for (i in 0 until childCount) {
-                    n.getChild(i)?.let { queue.addLast(it to childParentId) }
+                    n.getChild(i)?.let { child ->
+                        obtainedNodes[child] = true
+                        queue.addLast(child to childParentId)
+                    }
                 }
             }
 
@@ -519,6 +528,12 @@ object LiveDomIndex {
             pkgHotCache[activePkg] = snap
         }
         return snap
+        } finally {
+            for (node in obtainedNodes.keys) {
+                UiStateIndexer.safeRecycle(node)
+            }
+            obtainedNodes.clear()
+        }
     }
 
     private fun richnessScore(n: RichDomNode): Int {

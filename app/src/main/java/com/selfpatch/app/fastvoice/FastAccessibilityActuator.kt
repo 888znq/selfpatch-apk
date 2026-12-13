@@ -574,6 +574,7 @@ object FastAccessibilityActuator {
     }
 
     fun warmHotDomAsync(force: Boolean = false) {
+        if (!com.selfpatch.app.automation.AutomationSessionManager.isArmed()) return
         val now = SystemClock.elapsedRealtime()
         if (!force && now - lastWarmScheduleMs < 110L) return
         lastWarmScheduleMs = now
@@ -1482,39 +1483,11 @@ object FastAccessibilityActuator {
     fun dumpCompactUiTree(maxNodes: Int = 95): String =
         getHotDomFast(maxAgeMs = 350L, maxElements = maxNodes).neuralDump
 
-    suspend fun captureScreenshotBase64(maxSide: Int = 720, quality: Int = 55): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        val svc = MyAccessibilityService.instance ?: return null
-        return suspendCancellableCoroutine { cont ->
-            runCatching {
-                svc.takeScreenshot(Display.DEFAULT_DISPLAY, screenshotExec, object : AccessibilityService.TakeScreenshotCallback {
-                    override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
-                        val b64 = runCatching {
-                            val bmp = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
-                                ?.copy(Bitmap.Config.ARGB_8888, false)
-                            if (bmp != null) {
-                                val scale = maxSide.toFloat() / maxOf(bmp.width, bmp.height).coerceAtLeast(1)
-                                val small = if (scale < 1f) {
-                                    Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true)
-                                } else bmp
-                                val out = ByteArrayOutputStream()
-                                small.compress(Bitmap.CompressFormat.JPEG, quality, out)
-                                if (small !== bmp) small.recycle()
-                                bmp.recycle()
-                                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                            } else null
-                        }.onFailure { Log.w(TAG, "Screenshot encode failed: ${it.message}") }.getOrNull()
-                        runCatching { result.hardwareBuffer.close() }
-                        if (cont.isActive) cont.resume(b64)
-                    }
-
-                    override fun onFailure(errorCode: Int) {
-                        if (cont.isActive) cont.resume(null)
-                    }
-                })
-            }.onFailure {
-                if (cont.isActive) cont.resume(null)
-            }
-        }
+    suspend fun captureScreenshotBase64(
+        @Suppress("UNUSED_PARAMETER") maxSide: Int = 720,
+        @Suppress("UNUSED_PARAMETER") quality: Int = 55
+    ): String? {
+        // Hard constraint: zero screenshot capture and zero OCR; pure headless AccessibilityNodeInfo only
+        return null
     }
 }

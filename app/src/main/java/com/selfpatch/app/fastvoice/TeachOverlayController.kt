@@ -53,15 +53,14 @@ object TeachOverlayController {
     private var usingA11yOverlay = false
     private var dp = 1f
 
-    fun attach(context: Context) {
-        val ctx = MyAccessibilityService.instance ?: context.applicationContext
-        mainHandler.post { attachOnMain(ctx) }
+    fun attach(@Suppress("UNUSED_PARAMETER") context: Context) {
+        // Strictly headless zero-overlay mode
+        isAttached = false
+        isDomLayerVisible = false
     }
 
     fun onAccessibilityDisconnected() {
-        mainHandler.post {
-            if (usingA11yOverlay) detachOnMain()
-        }
+        mainHandler.post { detachOnMain() }
     }
 
     fun detach() {
@@ -78,13 +77,8 @@ object TeachOverlayController {
         isDomLayerVisible = false
     }
 
-    fun scheduleLiveDomRefresh(force: Boolean = false) {
-        val now = SystemClock.elapsedRealtime()
-        if (!force && now - lastDomRefreshMs < 240L) return
-        lastDomRefreshMs = now
-        domRefreshExec.execute {
-            runCatching { FastAccessibilityActuator.scrapeFullDom(maxElements = 240, publishToOverlay = false) }
-        }
+    fun scheduleLiveDomRefresh(@Suppress("UNUSED_PARAMETER") force: Boolean = false) {
+        // Task-scoped scraping runs strictly via UiStateIndexer while armed
     }
 
     fun updateDomElements(elements: List<FastAccessibilityActuator.DomElement>) {
@@ -202,73 +196,10 @@ object TeachOverlayController {
         }
     }
 
-    private fun attachOnMain(ctx: Context) {
-        val a11ySvc = MyAccessibilityService.instance
-        val wantA11y = a11ySvc != null
-        if (isAttached && usingA11yOverlay == wantA11y) {
-            dotView?.invalidate()
-            return
-        }
+    private fun attachOnMain(@Suppress("UNUSED_PARAMETER") ctx: Context) {
         detachOnMain()
-
-        val hostCtx: Context = a11ySvc ?: ctx.applicationContext
-        val overlayType = when {
-            a11ySvc != null -> WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Settings.canDrawOverlays(hostCtx) ->
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            else -> {
-                Log.w(TAG, "Overlay skipped: neither AccessibilityService nor SYSTEM_ALERT_WINDOW active")
-                return
-            }
-        }
-
-        dp = hostCtx.resources.displayMetrics.density
-        val wm = hostCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
-
-        val dotSize = px(12)
-        val dotParams = WindowManager.LayoutParams(
-            dotSize,
-            dotSize,
-            overlayType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = px(10)
-            y = px(10)
-        }
-
-        val flashLayer = ScreenEventFlashOverlayView(hostCtx, dp).apply {
-            visibility = View.GONE
-        }
-        val flashParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            overlayType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        )
-
-        val dot = StaticStatusDotView(hostCtx, dp)
-        runCatching {
-            wm.addView(dot, dotParams)
-            windowManager = wm
-            flashOverlayView = null
-            dotView = dot
-            usingA11yOverlay = (overlayType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
-            isAttached = true
-            isDomLayerVisible = false
-            Log.i(TAG, "Status dot overlay attached; event flash animations removed (a11y=$usingA11yOverlay)")
-        }.onFailure { err ->
-            runCatching { wm.removeViewImmediate(flashLayer) }
-            runCatching { wm.removeViewImmediate(dot) }
-            Log.w(TAG, "Overlay attach failed: ${err.message}")
-        }
+        isAttached = false
+        isDomLayerVisible = false
     }
 
     private fun detachOnMain() {

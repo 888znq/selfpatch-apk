@@ -800,8 +800,13 @@ object GeminiLearnerService {
     }
 
     fun onContinuousRestUtterance(ctx: Context, spokenText: String) {
-        val s = activeSession ?: return
         val raw = spokenText.trim()
+        if (com.selfpatch.app.automation.AutomationSessionManager.isAwaitingUserException() &&
+            com.selfpatch.app.automation.ExceptionRuleEngine.submitUserResponse(raw)
+        ) {
+            return
+        }
+        val s = activeSession ?: return
         val low = TwoStepVoiceMatcher.normalizeSpoken(raw)
         if (low.isEmpty()) return
         s.lastUserText = raw.take(90)
@@ -827,9 +832,41 @@ object GeminiLearnerService {
         onGuidedSpokenText(ctx, raw)
     }
 
+    fun runHeadlessAutomationTask(
+        ctx: Context,
+        taskPhrase: String,
+        targetPackageHint: String = "",
+        onComplete: ((com.selfpatch.app.automation.TaskResult) -> Unit)? = null
+    ) {
+        val appCtx = ctx.applicationContext
+        init(appCtx)
+        scope.launch {
+            val result = com.selfpatch.app.automation.TaskExecutionEngine.executeTask(
+                ctx = appCtx,
+                userIntent = taskPhrase,
+                targetPackageHint = targetPackageHint
+            )
+            lastStatus = if (result.success) {
+                "Done '${taskPhrase.take(36)}' (${result.stepsExecuted} steps, ${result.durationMs}ms)"
+            } else {
+                "Stopped '${taskPhrase.take(36)}': ${result.summary}"
+            }
+            notifyAllListeners(isBusy = false)
+            onComplete?.invoke(result)
+        }
+    }
+
     private suspend fun runAutonomousRestAttempt(ctx: Context, apiKey: String, session: LearningSession) {
         if (!busy.compareAndSet(false, true)) return
         try {
+            val headlessResult = com.selfpatch.app.automation.TaskExecutionEngine.executeTask(
+                ctx = ctx.applicationContext,
+                userIntent = session.triggerName
+            )
+            if (activeSession === session) {
+                onAutoAttemptResult(headlessResult.success, headlessResult.summary, fromLive = false)
+            }
+            if (headlessResult.durationMs >= 0L) return
             var completed = false
             var lastReason = ""
             for (turn in 1..MAX_AUTO_REST_TURNS) {
@@ -911,9 +948,14 @@ object GeminiLearnerService {
 
     fun onGuidedSpokenText(ctx: Context, spokenText: String) {
         val appCtx = ctx.applicationContext
+        val raw = spokenText.trim()
+        if (com.selfpatch.app.automation.AutomationSessionManager.isAwaitingUserException() &&
+            com.selfpatch.app.automation.ExceptionRuleEngine.submitUserResponse(raw)
+        ) {
+            return
+        }
         val session = activeSession ?: return
         if (suppressAutoCommit) return
-        val raw = spokenText.trim()
         val low = TwoStepVoiceMatcher.normalizeSpoken(raw)
         if (low.isEmpty()) return
 
@@ -1214,6 +1256,9 @@ object GeminiLearnerService {
 
     fun cancelSession(stopLive: Boolean = true, speakFeedback: Boolean = false) {
         cancelAutoCommit()
+        appCtxRef?.let {
+            com.selfpatch.app.automation.AutomationSessionManager.disarm(it, "session_cancelled", flushToFirebase = false)
+        }
         WorkflowDisambiguator.clear()
         WorkflowTeachController.clear()
         WorkflowVoiceChat.clear()
