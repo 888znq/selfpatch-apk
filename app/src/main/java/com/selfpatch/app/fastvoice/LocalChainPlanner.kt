@@ -37,6 +37,11 @@ object LocalChainPlanner {
     private val IN_APP_OPEN_RE = Regex("^open\\s+(?:the\\s+)?([a-z0-9][a-z0-9 &_-]{1,28}?)(?:\\s+(?:tab|folder|category|section|page))?$")
     private val IN_APP_TAP_RE = Regex("^(?:tap|click|press)\\s+(?:on\\s+)?(?:the\\s+)?([a-z0-9][a-z0-9 &_-]{0,28})$")
 
+    // HARD RULE: "play <song>" = YouTube in Brave -> search -> play first result (no relaunch if Brave already open)
+    private val PLAY_SONG_RE = Regex("^play\\s+(?:the\\s+)?(?:(?:song|track|video)\\s+)?(.+?)(?:\\s+(?:on|in)\\s+(?:brave\\s+)?(?:youtube|yt|brave))?$")
+    private val PLAY_NON_SONG_FIRST = setOf("first", "second", "third", "last", "next", "previous", "it", "that", "this", "pause", "resume", "again", "random")
+    private val PLAY_NON_SONG_WHOLE = setOf("music", "song", "track", "video", "playback", "some music", "something")
+
     private val APP_ALIASES = mapOf(
         "yt" to "youtube",
         "yt music" to "youtube music",
@@ -222,6 +227,13 @@ object LocalChainPlanner {
         CALL_RE.matchEntire(s)?.let { m ->
             val digits = m.groupValues[1].filter { it.isDigit() || it == '+' }
             return if (digits.length >= 3) "K:DIRECT_CALL|$digits" else null
+        }
+        PLAY_SONG_RE.matchEntire(s)?.let { m ->
+            val q = clean(m.groupValues[1])
+            val firstWord = q.substringBefore(' ')
+            if (q.isNotEmpty() && firstWord !in PLAY_NON_SONG_FIRST && q !in PLAY_NON_SONG_WHOLE) {
+                return "Q:brave youtube|$q"
+            }
         }
         OPEN_RE.matchEntire(s)?.let { m ->
             resolveAppPkg(m.groupValues[1])?.let { return "O:$it" }

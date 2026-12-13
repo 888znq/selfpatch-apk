@@ -960,6 +960,221 @@ object FastAccessibilityActuator {
         return ok to res
     }
 
+    private val YT_DURATION_RE = Regex("\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b|\\d+\\s*(?:minutes?|seconds?)\\s*(?:,|-|and)", RegexOption.IGNORE_CASE)
+    private val YT_SKIP_RE = Regex("shorts|sponsored|advert", RegexOption.IGNORE_CASE)
+
+    @Volatile private var lastWatchTapTop = -1
+
+    /** Real touch (45ms). Chromium ignores ACTION_CLICK / 2ms taps on web links, so web content needs a genuine gesture. */
+    private fun realTapWeb(svc: AccessibilityService, x: Float, y: Float, durationMs: Long = 45L): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val gd = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
+            .build()
+        val ok = runCatching { svc.dispatchGesture(gd, null, null) }.getOrDefault(false)
+        if (ok) TeachOverlayController.flashTapAt(x, y, "YT-PLAY")
+        return ok
+    }
+
+    /** Top Y of the highest visible /watch link in Brave, or -1 when none. */
+    private fun topWatchLinkTop(h: Int): Int {
+        val svc = MyAccessibilityService.instance ?: return -1
+        val root = foregroundRoot(svc) ?: return -1
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        val r = Rect()
+        val minY = (h * 0.12f).toInt()
+        var visited = 0
+        var best = -1
+        while (queue.isNotEmpty() && visited < 2500) {
+            val n = queue.removeFirst()
+            visited++
+            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.addLast(it) }
+            if (!n.isVisibleToUser) continue
+            val url = runCatching { n.extras?.getCharSequence("AccessibilityNodeInfo.targetUrl")?.toString() }
+                .getOrNull().orEmpty()
+            if (!url.contains("/watch")) continue
+            n.getBoundsInScreen(r)
+            if (r.isEmpty || r.top < minY || r.top >= h) continue
+            if (best == -1 || r.top < best) best = r.top
+        }
+        return best
+    }
+
+    /** True once the results list is gone / changed (topmost /watch link moved away from prevTop). */
+    private fun waitLeftResults(prevTop: Int, h: Int, timeoutMs: Long): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        runCatching { Thread.sleep(220L) }
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (topWatchLinkTop(h) != prevTop) return true
+            runCatching { Thread.sleep(90L) }
+        }
+        return false
+    }
+
+    /** On the watch page: if the player shows "Play" tap it; if it shows "Pause" it is already playing. */
+    private fun ensurePlayingInBrave(h: Int, timeoutMs: Long) {
+        val svc = MyAccessibilityService.instance ?: return
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        val r = Rect()
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val root = foregroundRoot(svc)
+            if (root != null) {
+                val queue = ArrayDeque<AccessibilityNodeInfo>()
+                queue.add(root)
+                var visited = 0
+                while (queue.isNotEmpty() && visited < 1500) {
+                    val n = queue.removeFirst()
+                    visited++
+                    for (i in 0 until n.childCount) n.getChild(i)?.let { queue.addLast(it) }
+                    if (!n.isVisibleToUser) continue
+                    val d = ((n.contentDescription?.toString().orEmpty()) + " " + (n.text?.toString().orEmpty()))
+                        .trim().lowercase()
+                    if (d.isEmpty() || d.length > 24) continue
+                    n.getBoundsInScreen(r)
+                    if (r.isEmpty || r.top > h * 0.5f) continue
+                    if (d.contains("pause video") || d == "pause") {
+                        Log.i(TAG, "PLAY-RULE player already playing")
+                        return
+                    }
+                    if (d.contains("play video") || d == "play") {
+                        realTapWeb(svc, r.exactCenterX(), r.exactCenterY())
+                        Log.i(TAG, "PLAY-RULE tapped player Play button")
+                        return
+                    }
+                }
+            }
+            runCatching { Thread.sleep(150L) }
+        }
+        Log.i(TAG, "PLAY-RULE no play/pause control seen (assuming autoplay)")
+    }
+
+    /**
+     * Primary pick: Chromium exposes each web link's destination in node extras ("AccessibilityNodeInfo.targetUrl").
+     * Click the topmost visible link whose URL is a /watch video (shorts use /shorts/, so they are skipped).
+     */
+    private fun tapFirstYoutubeWatchLink(h: Int): Boolean {
+        val svc = MyAccessibilityService.instance ?: return false
+        val root = foregroundRoot(svc) ?: return false
+        if (root.packageName?.toString()?.contains("brave", ignoreCase = true) != true) return false
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        val r = Rect()
+        val minY = (h * 0.12f).toInt()
+        var visited = 0
+        var best: AccessibilityNodeInfo? = null
+        var bestTop = Int.MAX_VALUE
+        var bestCx = 0
+        var bestCy = 0
+        while (queue.isNotEmpty() && visited < 2500) {
+            val n = queue.removeFirst()
+            visited++
+            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.addLast(it) }
+            if (!n.isVisibleToUser) continue
+            val url = runCatching { n.extras?.getCharSequence("AccessibilityNodeInfo.targetUrl")?.toString() }
+                .getOrNull().orEmpty()
+            if (url.isEmpty() || !url.contains("/watch")) continue
+            n.getBoundsInScreen(r)
+            if (r.isEmpty || r.top < minY || r.top >= h) continue
+            if (r.top < bestTop) {
+                bestTop = r.top
+                best = n
+                bestCx = r.centerX()
+                bestCy = r.centerY()
+            }
+        }
+        if (best == null) return false
+        val ok = realTapWeb(svc, bestCx.toFloat(), bestCy.toFloat())
+        Log.i(TAG, "PLAY-RULE watch-link TOUCH($bestCx,$bestCy) top=$bestTop ok=$ok visited=$visited")
+        if (ok) lastWatchTapTop = bestTop
+        return ok
+    }
+
+    /** Fallback pick: topmost sizeable tappable card below the header (clickable not required, short title links allowed). */
+    private fun pickFirstYoutubeVideo(els: List<DomElement>, w: Int, h: Int): DomElement? {
+        val minY = h * 0.18f
+        val maxY = h * 0.96f
+        var withDuration: DomElement? = null
+        var anyCard: DomElement? = null
+        for (el in els) {
+            if (!el.packageName.contains("brave", ignoreCase = true)) continue
+            if (el.editable) continue
+            if (!el.clickable && el.text.isEmpty() && el.contentDesc.isEmpty()) continue
+            if (el.bounds.width() < w * 0.40f || el.bounds.height() < h * 0.035f) continue
+            if (el.cy < minY || el.cy > maxY) continue
+            val blob = "${el.text} ${el.contentDesc}"
+            if (YT_SKIP_RE.containsMatchIn(blob)) continue
+            if (anyCard == null || el.bounds.top < anyCard.bounds.top) anyCard = el
+            if (YT_DURATION_RE.containsMatchIn(blob) && (withDuration == null || el.bounds.top < withDuration.bounds.top)) {
+                withDuration = el
+            }
+        }
+        return withDuration ?: anyCard
+    }
+
+    /**
+     * Blocking (called from the direct/macro executor threads): waits for the YouTube results in Brave
+     * and taps the first video. Returns (ok, tag).
+     */
+    fun playFirstYoutubeResultInBrave(query: String, timeoutMs: Long = 6000L): Pair<Boolean, String> {
+        val (w, h) = screenDimensions()
+        val hint = query.trim().lowercase().split(Regex("\\s+")).firstOrNull { it.length >= 3 }.orEmpty()
+        val t0 = SystemClock.elapsedRealtime()
+        val deadline = t0 + timeoutMs.coerceIn(1000L, 12_000L)
+        runCatching { Thread.sleep(250L) }
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val snap = scrapeFullDom(maxElements = 120, publishToOverlay = false, buildDump = false)
+            if (snap.activePkg.contains("brave", ignoreCase = true) && snap.elements.size >= 6) {
+                val hintSeen = hint.isEmpty() || snap.elements.any {
+                    it.text.lowercase().contains(hint) || it.contentDesc.lowercase().contains(hint)
+                }
+                val relaxed = SystemClock.elapsedRealtime() - t0 >= 2800L
+                if (hintSeen || relaxed) {
+                    if (tapFirstYoutubeWatchLink(h)) {
+                        val tappedTop = lastWatchTapTop
+                        if (!waitLeftResults(tappedTop, h, 1600L)) {
+                            // Title link ignored the touch: tap the thumbnail that sits just above the title.
+                            val svc = MyAccessibilityService.instance
+                            if (svc != null) {
+                                val ty = (tappedTop - h * 0.10f).coerceAtLeast(h * 0.20f)
+                                realTapWeb(svc, w * 0.5f, ty)
+                                Log.i(TAG, "PLAY-RULE retry thumbnail tap y=${ty.toInt()}")
+                                waitLeftResults(tappedTop, h, 1600L)
+                            }
+                        }
+                        ensurePlayingInBrave(h, 2500L)
+                        TeachOverlayController.flashFastestTask("Play: ${query.take(24)}", "HOT-YT-PLAY")
+                        Log.i(TAG, "PLAY-RULE played in ${SystemClock.elapsedRealtime() - t0}ms")
+                        return true to "HOT-YT-PLAY"
+                    }
+                    val pick = pickFirstYoutubeVideo(snap.elements, w, h)
+                    if (pick != null) {
+                        val (ok, _) = executeDomElementReflex(pick)
+                        if (ok) {
+                            TeachOverlayController.flashFastestTask("Play: ${query.take(24)}", "HOT-YT-PLAY")
+                            Log.i(TAG, "PLAY-RULE tapped first result '${pick.shortCode}' in ${SystemClock.elapsedRealtime() - t0}ms")
+                            return true to "HOT-YT-PLAY"
+                        }
+                    }
+                }
+            }
+            runCatching { Thread.sleep(120L) }
+        }
+        Log.w(TAG, "PLAY-RULE no playable result found for '$query'")
+        lastDomSnapshot?.let { s ->
+            Log.w(TAG, "PLAY-RULE DUMP pkg=${s.activePkg} n=${s.elements.size} screen=${s.screenW}x${s.screenH}")
+            for (el in s.elements.take(30)) {
+                Log.w(
+                    TAG,
+                    "PLAY-RULE DUMP #${el.index} ${el.className} c=${el.clickable} " +
+                        "b=${el.bounds.left},${el.bounds.top},${el.bounds.right},${el.bounds.bottom} " +
+                        "t='${el.text.take(30)}' d='${el.contentDesc.take(30)}'"
+                )
+            }
+        }
+        return false to "yt_result_not_found"
+    }
+
     suspend fun dispatchSwipe(svc: AccessibilityService, direction: String): Boolean {
         val dm = svc.resources.displayMetrics
         val w = dm.widthPixels.toFloat()

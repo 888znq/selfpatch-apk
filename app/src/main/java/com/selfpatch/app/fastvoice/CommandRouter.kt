@@ -405,6 +405,7 @@ object CommandRouter {
 
         val (uriStr, preferredPkg) = when {
             app.contains("maps") || app == "map" -> return openMapsRouteOrSearch(ctx, q, forceRoute = false)
+            app.contains("brave") && app.contains("youtube") -> return playYoutubeInBrave(ctx, q)
             app.contains("youtube.music") || app.contains("yt music") || app.contains("youtube music") ->
                 "https://music.youtube.com/search?q=$enc" to "com.google.android.apps.youtube.music"
             app.contains("youtube") || app == "yt" ->
@@ -430,6 +431,27 @@ object CommandRouter {
         }
         ctx.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         return "search:$q"
+    }
+
+    private const val BRAVE_PKG = "com.brave.browser"
+
+    /**
+     * HARD RULE "play <song>": YouTube search results opened inside Brave, then first result is played.
+     * One Brave-targeted VIEW intent: if Brave is already open it is simply brought forward (no relaunch step).
+     */
+    private fun playYoutubeInBrave(ctx: Context, rawQuery: String): String {
+        val q = rawQuery.trim()
+        if (q.isEmpty()) return "err:empty_play_query"
+        val uri = Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(q)}")
+        val braveFg = FastAccessibilityActuator.currentForegroundPackage().equals(BRAVE_PKG, ignoreCase = true)
+        val intent = Intent(Intent.ACTION_VIEW, uri)
+            .setPackage(BRAVE_PKG)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val started = runCatching { ctx.startActivity(intent); true }.getOrDefault(false)
+        if (!started) return "err:brave_not_found"
+        Log.i(TAG, "PLAY-RULE brave=${if (braveFg) "already-open(no relaunch)" else "opened"} q='$q'")
+        val (ok, tag) = FastAccessibilityActuator.playFirstYoutubeResultInBrave(q)
+        return if (ok) "yt_play_brave:$q" else "err:$tag"
     }
 
     private fun globalA11y(actionId: Int, label: String): String {

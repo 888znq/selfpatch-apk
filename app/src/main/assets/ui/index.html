@@ -3884,5 +3884,134 @@
 </script>
 <!-- CORE_V1_HUD_END -->
 <script src="blackhole.js"></script>
+
+<style id="homeOrbStyles">
+  #homeOrb {
+    position: fixed;
+    inset: 0;
+    z-index: 400;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #0b0d12;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    box-sizing: border-box;
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #homeOrb[hidden] { display: none !important; }
+  #homeOrb .ho-orb {
+    width: min(56vw, 56vh, 260px);
+    aspect-ratio: 1 / 1;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #cfe0ff 0%, #528bff 34%, #1d2f7a 70%, #0b0d12 100%);
+    box-shadow: 0 0 60px 12px rgba(82, 139, 255, 0.45), inset 0 0 40px rgba(255, 255, 255, 0.15);
+    animation: hoBreath 3.2s ease-in-out infinite;
+    will-change: transform;
+  }
+  #homeOrb.on .ho-orb {
+    animation-duration: 1s;
+    box-shadow: 0 0 80px 20px rgba(82, 139, 255, 0.7), inset 0 0 40px rgba(255, 255, 255, 0.25);
+  }
+  #homeOrb.pulse .ho-orb { animation: hoPulse 0.35s ease-out 1, hoBreath 3.2s ease-in-out 0.35s infinite; }
+  @keyframes hoBreath { 0%, 100% { transform: scale(0.94); } 50% { transform: scale(1.06); } }
+  @keyframes hoPulse { 0% { transform: scale(1); } 40% { transform: scale(1.18); } 100% { transform: scale(1); } }
+  #homeOrbDot {
+    position: fixed;
+    top: calc(2px + env(safe-area-inset-top, 0px));
+    right: 4px;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    z-index: 460;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #homeOrbDot[hidden] { display: none !important; }
+  #homeOrbDot::after {
+    content: "";
+    position: absolute;
+    left: 7px;
+    top: 7px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #cfe0ff, #528bff 60%, #1d2f7a);
+    box-shadow: 0 0 8px rgba(82, 139, 255, 0.7);
+    opacity: 0.55;
+  }
+  #homeOrbDot:active::after { opacity: 1; }
+</style>
+
+<div id="homeOrb" aria-label="Orb"><div class="ho-orb"></div></div>
+<button id="homeOrbDot" type="button" aria-label="Show orb" hidden></button>
+
+<script id="homeOrbScript">
+(function () {
+  'use strict';
+  var ov = document.getElementById('homeOrb');
+  var dot = document.getElementById('homeOrbDot');
+  if (!ov || !dot) return;
+  var pressT = 0, pollId = 0, longFired = false;
+
+  function poll() {
+    var b = window.NativeBridge;
+    if (!b || !b.getCoreV1StatusJson) return;
+    try {
+      var st = JSON.parse(b.getCoreV1StatusJson());
+      var m = String((st.hephaestus && st.hephaestus.vadMode) || 'idle').toLowerCase();
+      ov.classList.toggle('on', m !== 'idle' && m !== '');
+    } catch (e) {}
+  }
+
+  function show() {
+    var od = document.getElementById('odonataModal');
+    if (od) od.hidden = true;
+    var cp = document.getElementById('coreV1Panel');
+    var cc = document.getElementById('cv1Close');
+    if (cp && !cp.hidden && cc) cc.click();
+    ov.hidden = false;
+    dot.hidden = true;
+    clearInterval(pollId);
+    poll();
+    pollId = setInterval(poll, 600);
+  }
+
+  function hide() {
+    ov.hidden = true;
+    dot.hidden = false;
+    clearInterval(pollId);
+    pollId = 0;
+  }
+
+  function clearPress() { clearTimeout(pressT); pressT = 0; }
+
+  ov.addEventListener('pointerdown', function () {
+    longFired = false;
+    clearPress();
+    pressT = setTimeout(function () { longFired = true; hide(); }, 550);
+  });
+  ov.addEventListener('pointerup', function () {
+    clearPress();
+    if (longFired) return;
+    ov.classList.remove('pulse');
+    void ov.offsetWidth;
+    ov.classList.add('pulse');
+  });
+  ov.addEventListener('pointercancel', clearPress);
+  ov.addEventListener('pointerleave', clearPress);
+  ov.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+  dot.addEventListener('click', show);
+
+  window.showHomeOrb = show;
+  window.hideHomeOrb = hide;
+  show();
+})();
+</script>
 </body>
 </html>

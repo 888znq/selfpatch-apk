@@ -1,6 +1,9 @@
 package com.selfpatch.app
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.AlertDialog
@@ -44,6 +47,7 @@ import com.selfpatch.app.fastvoice.TeachOverlayController
 import com.selfpatch.app.fastvoice.TwoStepCommands
 import com.selfpatch.app.fastvoice.TwoStepItem
 import com.selfpatch.app.fastvoice.TwoStepKind
+import com.selfpatch.app.ui.ArmedOrbView
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -101,6 +105,7 @@ class MainActivity : Activity() {
     private var routineLocked = false
     private val routineDone = LinkedHashMap<String, Boolean>()
     @Volatile private var cachedShizukuReady = false
+    private var orb: ArmedOrbView? = null
 
     private val registryListener: () -> Unit = {
         runOnUiThread {
@@ -192,12 +197,14 @@ class MainActivity : Activity() {
             }
         }
 
+        lastSeenExecSeq = FastVoiceService.execSeq.get()
         FastVoiceService.onUiUpdate = {
             runOnUiThread {
                 updateLiveStatus()
                 val curSeq = FastVoiceService.execSeq.get()
                 if (curSeq != lastSeenExecSeq) {
                     lastSeenExecSeq = curSeq
+                    orb?.fire()
                     if (showingSettings) {
                         window.decorView.postDelayed({ renderList() }, 200L)
                     }
@@ -212,8 +219,6 @@ class MainActivity : Activity() {
         refreshSavedMultiStepList()
         TeachOverlayController.attach(this)
         updateLiveStatus()
-        mainHandler.removeCallbacks(clockTicker)
-        clockTicker.run()
         if (showingSettings) renderList()
     }
 
@@ -369,7 +374,6 @@ class MainActivity : Activity() {
         topBar.addView(dashEngineBadge)
         topBar.addView(btnBench)
         topBar.addView(btnAllTasks)
-        homeView.addView(topBar)
 
         val dashCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -387,7 +391,8 @@ class MainActivity : Activity() {
                 1f
             )
         }
-        homeView.addView(dashScroll)
+        // Home screen = armed orb only (tap: fire animation, no settings entry)
+        homeView.addView(buildOrb())
 
         // 1) Hero Clock & Date Card (HHMMSS + Full Day + DD - Month - YYYY)
         val heroCard = LinearLayout(this).apply {
@@ -917,6 +922,14 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
+    private fun buildOrb(): ArmedOrbView = ArmedOrbView(this).apply {
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        setOnClickListener {
+            if (!FastVoiceService.isRunning) ensureMicAndStartVoice()
+        }
+        orb = this
+    }
+
     private fun ensureMicAndStartVoice() {
         val missing = mutableListOf<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -1209,6 +1222,11 @@ class MainActivity : Activity() {
         val hasErr = FastVoiceService.lastError.isNotBlank()
         val geminiOn = GeminiLearnerService.isSessionActive() || GeminiLiveVoiceSession.isActive
         val activeTask = GeminiLearnerService.activeSession?.triggerName.orEmpty()
+        orb?.mode = when {
+            hasErr || !voiceOn -> ArmedOrbView.Mode.OFF
+            geminiOn -> ArmedOrbView.Mode.LIVE
+            else -> ArmedOrbView.Mode.ARMED
+        }
 
         val badgeTxt = when {
             hasErr -> "ERR · ${FastVoiceService.lastError}"
@@ -1242,7 +1260,6 @@ class MainActivity : Activity() {
 
     private fun updateSummary() {
         updateLiveStatus()
-        updateClockAndTelemetry()
         val voiceOn = FastVoiceService.isRunning
         val a11y = if (MyAccessibilityService.isRunning) "OK" else "OFF"
         val shizuku = if (cachedShizukuReady) "OK" else "OFF"

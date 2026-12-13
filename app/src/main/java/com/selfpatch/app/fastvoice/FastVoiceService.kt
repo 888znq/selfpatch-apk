@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -186,7 +187,69 @@ class FastVoiceService : Service() {
     )
 
     private val restartRunnable = Runnable {
-        if (!destroyed && isRunning && !liveMicPaused && cnn?.isRunning != true) startListeningInternal()
+        if (!destroyed && isRunning && !liveMicPaused && !mediaHold && cnn?.isRunning != true) startListeningInternal()
+    }
+
+    // MEDIA-HOLD: while a song plays (play-rule), the SpeechRecognizer is parked. Each recognizer start requests
+    // transient audio focus (pauses the player) and the mic hears lyrics as fake commands.
+    @Volatile private var mediaHold = false
+    private var mediaHoldSinceMs = 0L
+    private var mediaSeenActive = false
+    private var mediaIdlePolls = 0
+
+    private val mediaWatchRunnable = object : Runnable {
+        override fun run() {
+            if (destroyed || !isRunning || !mediaHold) return
+            val am = getSystemService(AudioManager::class.java)
+            val active = am?.isMusicActive == true
+            val heldMs = SystemClock.elapsedRealtime() - mediaHoldSinceMs
+            if (active) {
+                if (!mediaSeenActive) Log.i(TAG, "MEDIA-HOLD music is active after ${heldMs}ms")
+                mediaSeenActive = true
+                mediaIdlePolls = 0
+            } else {
+                mediaIdlePolls++
+            }
+            val release = when {
+                mediaSeenActive && mediaIdlePolls >= 2 -> "music stopped/paused"
+                !mediaSeenActive && heldMs > 20_000L -> "music never started"
+                heldMs > 30L * 60L * 1000L -> "30min safety"
+                else -> null
+            }
+            if (release != null) {
+                exitMediaHold(release)
+                return
+            }
+            mainHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    private fun enterMediaHold(reason: String) {
+        mainHandler.post {
+            if (destroyed || !isRunning) return@post
+            mediaHold = true
+            mediaHoldSinceMs = SystemClock.elapsedRealtime()
+            mediaSeenActive = false
+            mediaIdlePolls = 0
+            cancelPendingPrefix()
+            cancelUnmatchedFastTrigger()
+            cancelGuidedFastTrigger()
+            mainHandler.removeCallbacks(restartRunnable)
+            listeningNow = false
+            partialHandled = true
+            consumedWordCount = 0
+            destroyRecognizer()
+            Log.i(TAG, "MEDIA-HOLD on ($reason) -> SpeechRecognizer parked (no focus steal, no lyric parsing)")
+            mainHandler.removeCallbacks(mediaWatchRunnable)
+            mainHandler.postDelayed(mediaWatchRunnable, 1000L)
+        }
+    }
+
+    private fun exitMediaHold(why: String) {
+        mediaHold = false
+        mainHandler.removeCallbacks(mediaWatchRunnable)
+        Log.i(TAG, "MEDIA-HOLD off ($why) -> resuming mic")
+        if (!destroyed && isRunning && !liveMicPaused && cnn?.isRunning != true) scheduleRestart(200L)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -257,6 +320,8 @@ class FastVoiceService : Service() {
         cnn?.stop()
         cnn = null
         mainHandler.removeCallbacks(restartRunnable)
+        mainHandler.removeCallbacks(mediaWatchRunnable)
+        mediaHold = false
         benchmark?.unregister(this)
         destroyRecognizer()
         releaseSafeWakeLock()
@@ -525,7 +590,7 @@ class FastVoiceService : Service() {
     }
 
     private fun startListeningInternal() {
-        if (destroyed || !isRunning || liveMicPaused) return
+        if (destroyed || !isRunning || liveMicPaused || mediaHold) return
         ensureRecognizer()
         val r = recognizer ?: return
         val prof = currentProfile()
@@ -566,7 +631,7 @@ class FastVoiceService : Service() {
             )
             return
         }
-        if (forcedCallback == null && (liveMicPaused || GeminiLearnerService.isSpeaking || GeminiLiveVoiceSession.ownsAudioMic())) return
+        if (forcedCallback == null && (liveMicPaused || mediaHold || GeminiLearnerService.isSpeaking || GeminiLiveVoiceSession.ownsAudioMic())) return
 
         lastHeard = primary
 
@@ -805,6 +870,7 @@ class FastVoiceService : Service() {
                 plan != null -> {
                     consumedWordCount = words.size
                     Log.i(TAG, "HOT-CHAIN '$seg' ${plan.head}")
+                    if (plan.head.any { it.startsWith("Q:brave youtube|") }) enterMediaHold("play-rule '$seg'")
                     execPool.execute { kotlinx.coroutines.runBlocking { LocalChainPlanner.execute(plan.head) } }
                 }
                 reflex != null -> tryFireHotDomReflex(seg, seg, words.size, t0, !isPartial, null, appHint)
