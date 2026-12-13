@@ -109,6 +109,10 @@ object OpcodeIrEngine {
             sb.append(el.text.replace(';', ' ').replace('\n', ' ').take(24))
             readN++
         }
+        val prefsWire = WorkflowPreferenceStore.wireLine()
+        if (prefsWire.isNotEmpty()) {
+            sb.append('\n').append(prefsWire)
+        }
         return sb.toString()
     }
 
@@ -142,8 +146,11 @@ object OpcodeIrEngine {
         var sawDirect = false
         var bad = 0
 
-        // Tolerate Gemini gluing opcodes with '|' instead of ';' (e.g. K:WIFI_ON|||K:GLOBAL_SCREENSHOT)
-        val normalized = trimmed.replace(Regex("\\|+(?=(?:O|T|C|I0|I|U|M|Q|S|E|K|W):)"), ";")
+        // Strip leaked [FIN] markers and tolerate Gemini gluing opcodes with '|' or '>' (from PREFS) instead of ';'
+        val cleaned = trimmed.replace(Regex("\\[FIN\\]", RegexOption.IGNORE_CASE), "")
+        val normalized = cleaned
+            .replace(Regex("\\|+(?=(?:O|T|C|I0|I|U|M|Q|S|E|K|W):)"), ";")
+            .replace(Regex("\\s*>\\s*(?=(?:O|T|C|I0|I|U|M|Q|S|E|K|W):|[BHN](?:$|\\s|>|;))"), ";")
         val tokens = normalized.split(';').map { it.trim() }.filter { it.isNotEmpty() }
         for (tok in tokens) {
             val upper = tok.uppercase(Locale.US)
@@ -192,7 +199,17 @@ object OpcodeIrEngine {
                     val x = xy.getOrNull(0)?.trim()?.toIntOrNull()
                     val y = xy.getOrNull(1)?.trim()?.toIntOrNull()
                     if (xy.size == 2 && x != null && y != null && x >= 0 && y >= 0) {
-                        steps.add(MacroStep.ClickCoordinates(x, y))
+                        val healed = if (!sawOpenApp && x in 1..120) {
+                            FastAccessibilityActuator.resolveDomElement(x)?.takeIf { el ->
+                                kotlin.math.abs(el.cy - y) <= 25 && kotlin.math.abs(el.cx - x) >= 60
+                            }
+                        } else null
+                        if (healed != null) {
+                            Log.i(TAG, "HEAL C:$x,$y -> T:$x(${healed.shortCode})@${healed.cx},${healed.cy}")
+                            steps.add(FastAccessibilityActuator.domElementToStep(healed))
+                        } else {
+                            steps.add(MacroStep.ClickCoordinates(x, y))
+                        }
                     } else bad++
                 }
                 upper.startsWith("I0:") -> {
@@ -204,10 +221,15 @@ object OpcodeIrEngine {
                     if (text.isNotEmpty()) steps.add(MacroStep.InputText(text, submit = true))
                 }
                 upper.startsWith("U:") -> {
-                    val url = tok.substring(2).trim()
-                    if (url.isNotEmpty()) {
-                        steps.add(MacroStep.SystemAction(SystemOp.OPEN_URL, target = url))
-                        sawDirect = true
+                    val rawU = tok.substring(2).trim()
+                    if (rawU.isNotEmpty()) {
+                        val pipeIdx = rawU.indexOf('|')
+                        val url = if (pipeIdx > 0) rawU.substring(0, pipeIdx).trim() else rawU
+                        val explicitPkg = if (pipeIdx > 0) rawU.substring(pipeIdx + 1).trim() else ""
+                        if (url.isNotEmpty()) {
+                            steps.add(MacroStep.SystemAction(SystemOp.OPEN_URL, target = url, value = explicitPkg))
+                            sawDirect = true
+                        }
                     }
                 }
                 upper.startsWith("M:") -> {
@@ -240,10 +262,31 @@ object OpcodeIrEngine {
                     steps.add(MacroStep.Scroll(dir))
                 }
                 upper.startsWith("E:") -> {
-                    val q = tok.substring(2).trim()
+                    var q = tok.substring(2).trim()
+                    var fx = -1
+                    var fy = -1
+                    val atIdx = q.lastIndexOf('@')
+                    if (atIdx > 0) {
+                        val xy = q.substring(atIdx + 1).trim().split(',')
+                        val px = xy.getOrNull(0)?.trim()?.toIntOrNull()
+                        val py = xy.getOrNull(1)?.trim()?.toIntOrNull()
+                        if (xy.size == 2 && px != null && py != null && px >= 0 && py >= 0) {
+                            fx = px
+                            fy = py
+                            q = q.substring(0, atIdx).trim()
+                        }
+                    }
                     if (q.isNotEmpty()) {
-                        if (q.contains(":id/")) steps.add(MacroStep.ClickByTextOrId(viewId = q))
-                        else steps.add(MacroStep.ClickByTextOrId(text = q))
+                        when {
+                            q.contains(":id/") ->
+                                steps.add(MacroStep.ClickByTextOrId(viewId = q, fallbackX = fx, fallbackY = fy))
+                            q.contains('_') && !q.contains(' ') ->
+                                steps.add(MacroStep.ClickByTextOrId(text = q, viewId = q, fallbackX = fx, fallbackY = fy))
+                            else ->
+                                steps.add(MacroStep.ClickByTextOrId(text = q, fallbackX = fx, fallbackY = fy))
+                        }
+                    } else if (fx >= 0 && fy >= 0) {
+                        steps.add(MacroStep.ClickCoordinates(fx, fy))
                     }
                 }
                 upper.startsWith("W:") -> {

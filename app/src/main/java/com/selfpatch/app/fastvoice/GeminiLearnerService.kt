@@ -95,6 +95,8 @@ object GeminiLearnerService {
     @Volatile private var appCtxRef: Context? = null
     private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
+    private var disambigPlayer: android.media.MediaPlayer? = null
+    private var disambigUnlockRunnable: Runnable? = null
     private val speakUnlockRunnable = Runnable {
         isSpeaking = false
         if (!GeminiLiveVoiceSession.isActive) {
@@ -225,10 +227,136 @@ object GeminiLearnerService {
         return true
     }
 
+    /**
+     * Dedicated minimal voice prompt ONLY for workflow disambiguation questions.
+     * Synthesizes to a WAV file and plays inside our own process via MediaPlayer so it is
+     * unaffected by Shizuku muting `com.google.android.tts` PLAY_AUDIO for recognizer beeps.
+     */
+    fun speakDisambiguation(question: String, onFinished: (() -> Unit)? = null): Boolean {
+        val clean = question.trim()
+        if (clean.isEmpty()) {
+            onFinished?.invoke()
+            return false
+        }
+        val ctx = appCtxRef
+        ctx?.let { init(it) }
+        if (!ttsReady || tts == null || ctx == null) {
+            Log.w(TAG, "DISAMBIG-TTS unavailable -> overlay-only prompt: '$clean'")
+            onFinished?.invoke()
+            return false
+        }
+        isSpeaking = true
+        FastVoiceService.pauseForLiveSession()
+        mainHandler.post {
+            routeToMainSpeaker()
+            runCatching {
+                val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (am != null && am.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                }
+            }
+            val finished = AtomicBoolean(false)
+            fun releaseMic() {
+                if (!finished.compareAndSet(false, true)) return
+                disambigUnlockRunnable?.let { mainHandler.removeCallbacks(it) }
+                disambigUnlockRunnable = null
+                mainHandler.removeCallbacks(speakUnlockRunnable)
+                runCatching {
+                    disambigPlayer?.stop()
+                    disambigPlayer?.release()
+                }
+                disambigPlayer = null
+                isSpeaking = false
+                if (!GeminiLiveVoiceSession.ownsAudioMic()) {
+                    FastVoiceService.resumeFromLiveSession()
+                }
+                onFinished?.invoke()
+            }
+            disambigUnlockRunnable?.let { mainHandler.removeCallbacks(it) }
+            val watchdog = Runnable { releaseMic() }
+            disambigUnlockRunnable = watchdog
+            mainHandler.postDelayed(watchdog, 7500L)
+
+            val wavFile = java.io.File(ctx.cacheDir, "disambig_prompt.wav")
+            val uid = "disambig_${System.currentTimeMillis()}"
+            runCatching {
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        isSpeaking = true
+                    }
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId != uid) return
+                        mainHandler.post {
+                            if (finished.get() || !wavFile.exists() || wavFile.length() <= 44L) {
+                                releaseMic()
+                                return@post
+                            }
+                            runCatching {
+                                runCatching {
+                                    disambigPlayer?.stop()
+                                    disambigPlayer?.release()
+                                }
+                                val mp = android.media.MediaPlayer().apply {
+                                    setAudioAttributes(
+                                        AudioAttributes.Builder()
+                                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                            .build()
+                                    )
+                                    setDataSource(wavFile.absolutePath)
+                                    setOnCompletionListener {
+                                        mainHandler.postDelayed({ releaseMic() }, 180L)
+                                    }
+                                    setOnErrorListener { _, _, _ ->
+                                        mainHandler.post { releaseMic() }
+                                        true
+                                    }
+                                    prepare()
+                                    start()
+                                }
+                                disambigPlayer = mp
+                                Log.i(TAG, "DISAMBIG-TTS playing WAV (${wavFile.length()}B) -> '$clean'")
+                            }.onFailure { err ->
+                                Log.w(TAG, "DISAMBIG-TTS MediaPlayer failed: ${err.message}")
+                                releaseMic()
+                            }
+                        }
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        mainHandler.post { releaseMic() }
+                    }
+                })
+                val res = tts?.synthesizeToFile(clean, Bundle(), wavFile, uid) ?: TextToSpeech.ERROR
+                if (res != TextToSpeech.SUCCESS) {
+                    Log.w(TAG, "DISAMBIG-TTS synthesizeToFile err=$res -> fallback speak")
+                    val params = Bundle().apply {
+                        putString(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC.toString())
+                    }
+                    tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, params, "disambig_fb_$uid")
+                    mainHandler.postDelayed({ releaseMic() }, 2800L)
+                }
+            }.onFailure {
+                Log.w(TAG, "DISAMBIG-TTS failed: ${it.message}")
+                releaseMic()
+            }
+        }
+        return true
+    }
+
     private fun stopTts() {
         mainHandler.removeCallbacks(speakUnlockRunnable)
+        disambigUnlockRunnable?.let { mainHandler.removeCallbacks(it) }
+        disambigUnlockRunnable = null
         isSpeaking = false
-        mainHandler.post { runCatching { tts?.stop() } }
+        mainHandler.post {
+            runCatching { tts?.stop() }
+            runCatching {
+                disambigPlayer?.stop()
+                disambigPlayer?.release()
+            }
+            disambigPlayer = null
+        }
     }
 
     private fun notifyAllListeners(isBusy: Boolean = false) {
@@ -253,7 +381,15 @@ object GeminiLearnerService {
         val cfg = CommandRegistry.snapshot().config
         if (!cfg.learnerEnabled) return
         if (activeSession != null || GeminiLiveVoiceSession.isActive) return
-        val clean = TwoStepVoiceMatcher.normalizeSpoken(spokenPhrase)
+        val clean = if (WorkflowDisambiguator.containsDevanagari(spokenPhrase) ||
+            WorkflowDisambiguator.hasPreservedPunctuation(spokenPhrase)
+        ) {
+            WorkflowDisambiguator.normalizePreserveIndic(spokenPhrase)
+        } else {
+            TwoStepVoiceMatcher.normalizeSpoken(spokenPhrase).ifBlank {
+                WorkflowDisambiguator.normalizePreserveIndic(spokenPhrase)
+            }
+        }
         if (clean.length < 3) return
 
         val now = System.currentTimeMillis()
@@ -301,7 +437,15 @@ object GeminiLearnerService {
 
     /** Every command is a fresh task: preempt whatever is running, reuse the hot socket. */
     fun runTask(ctx: Context, phrase: String) {
-        val clean = TwoStepVoiceMatcher.normalizeSpoken(phrase)
+        val clean = if (WorkflowDisambiguator.containsDevanagari(phrase) ||
+            WorkflowDisambiguator.hasPreservedPunctuation(phrase)
+        ) {
+            WorkflowDisambiguator.normalizePreserveIndic(phrase)
+        } else {
+            TwoStepVoiceMatcher.normalizeSpoken(phrase).ifBlank {
+                WorkflowDisambiguator.normalizePreserveIndic(phrase)
+            }
+        }
         if (activeSession != null || GeminiLiveVoiceSession.isActive) cancelSession()
         if (clean == "stop" || clean == "cancel") return
         lastTriggerAtMs = 0L
@@ -1071,6 +1215,9 @@ object GeminiLearnerService {
 
     fun cancelSession(stopLive: Boolean = true, speakFeedback: Boolean = false) {
         cancelAutoCommit()
+        WorkflowDisambiguator.clear()
+        WorkflowTeachController.clear()
+        WorkflowVoiceChat.clear()
         val s = activeSession
         if (s != null && s.longSession && !stopLive) {
             clearCurrentTaskInLongSession()

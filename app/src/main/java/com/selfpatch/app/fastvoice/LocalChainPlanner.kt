@@ -232,7 +232,11 @@ object LocalChainPlanner {
             val q = clean(m.groupValues[1])
             val firstWord = q.substringBefore(' ')
             if (q.isNotEmpty() && firstWord !in PLAY_NON_SONG_FIRST && q !in PLAY_NON_SONG_WHOLE) {
-                return "Q:brave youtube|$q"
+                return if (WorkflowPreferenceStore.isBraveYoutubeSongPref()) {
+                    "Q:brave youtube|$q"
+                } else {
+                    "Q:song|$q"
+                }
             }
         }
         OPEN_RE.matchEntire(s)?.let { m ->

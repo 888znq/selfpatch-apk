@@ -10,7 +10,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -18,13 +20,16 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.selfpatch.app.MainActivity
+import com.selfpatch.app.context.IntentContextBus
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -46,7 +51,7 @@ class FastVoiceService : Service() {
 
     companion object {
         private const val TAG = "FastVoice"
-        private const val CHANNEL_ID = "fastvoice_silent_v1"
+        private const val CHANNEL_ID = "fastvoice_silent_v2"
         private const val NOTIF_ID = 7101
         private const val DUPLICATE_COOLDOWN_MS = 1100L
         private const val KEEP_STREAM_LIVE = true
@@ -111,6 +116,10 @@ class FastVoiceService : Service() {
             activeInstance?.setLiveMicPaused(false)
         }
 
+        fun enterMediaHoldFromExternal(reason: String) {
+            activeInstance?.enterMediaHold(reason)
+        }
+
         fun runForcedBenchmarkNow(customPhrase: String? = null) {
             activeInstance?.benchmark?.trigger(customPhrase)
         }
@@ -129,7 +138,7 @@ class FastVoiceService : Service() {
     private val profiles: List<SrProfile> by lazy {
         val defTag = Locale.getDefault().toLanguageTag().ifBlank { "en-IN" }
         buildList {
-            // Old fast build (v175) used the system recognizer with PREFER_OFFLINE (Soda): lowest partial latency. Keep it first.
+            // System recognizer with PREFER_OFFLINE (Soda) gives reliable lowest-latency streaming; keep it first.
             add(SrProfile("sys-offline($defTag)", onDevice = false, preferOffline = true, langTag = defTag))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 add(SrProfile("on-device($defTag)", onDevice = true, preferOffline = true, langTag = defTag))
@@ -143,6 +152,33 @@ class FastVoiceService : Service() {
     }
 
     private var profileIdx = 0
+    private var consecutiveSrErrors = 0
+    private var srMutedNotif = false
+    private var srMutedSystem = false
+    private var srMutedA11y = false
+    private var srMutedMusic = false
+    @Volatile private var srProvidersSilenced = false
+    @Volatile private var srSilenceInFlight = false
+    @Volatile private var externalMediaPlaying = false
+    private var mediaConfirmPending = false
+    private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
+    private val externalMediaConfirmRunnable = Runnable {
+        mediaConfirmPending = false
+        val am = getSystemService(AudioManager::class.java) ?: return@Runnable
+        if (am.isMusicActive) {
+            externalMediaPlaying = true
+            restoreMusicStreamOnly()
+        }
+    }
+    private val externalMediaIdleRunnable = Runnable {
+        val am = getSystemService(AudioManager::class.java) ?: return@Runnable
+        if (!am.isMusicActive) {
+            externalMediaPlaying = false
+            if (!destroyed && isRunning && !liveMicPaused && !mediaHold && recognizer != null) {
+                acquireSrSilence()
+            }
+        }
+    }
     private var modelDownloadRequested = false
     private var loggedReadyForProfile = -1
 
@@ -162,6 +198,8 @@ class FastVoiceService : Service() {
     private var lastConsumedTwoStep: TwoStepVoiceMatch? = null
     private var lastExecutedTaskPhrase: String = ""
     private var lastExecutedTaskAtMs: Long = 0L
+    @Volatile private var lastGeminiTaskPhrase: String = ""
+    @Volatile private var lastGeminiTaskAtMs: Long = 0L
     @Volatile private var liveMicPaused = false
     @Volatile private var partialHandled = false
     private var lastFireKey = ""
@@ -248,7 +286,7 @@ class FastVoiceService : Service() {
             listeningNow = false
             mainHandler.removeCallbacks(restartRunnable)
             cnn?.stop()
-            destroyRecognizer()
+            destroyRecognizer(keepSilence = false)
             if (GeminiLearnerService.isSessionActive()) {
                 GeminiLearnerService.cancelSession(stopLive = true, speakFeedback = false)
             }
@@ -364,7 +402,14 @@ class FastVoiceService : Service() {
         destroyed = false
         val firstStart = !isRunning
         warmPool.execute {
+            runCatching {
+                val am = getSystemService(AudioManager::class.java)
+                if (am != null && am.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                }
+            }
             CommandRegistry.init(this)
+            WorkflowPreferenceStore.initAndSyncAsync(applicationContext)
             GeminiLearnerService.init(this)
             if (voiceIndex.items.isEmpty()) reloadIndex()
             mainHandler.post {
@@ -375,6 +420,7 @@ class FastVoiceService : Service() {
                 val warmed = runCatching { TwoStepCommands.warmShizuku() }.getOrDefault(false)
                 Log.i(TAG, "Persistent Shizuku pre-warm -> $warmed")
             }
+            silenceRecognitionProvidersViaShizuku()
             GeminiLearnerService.preWarmHotStandby(applicationContext)
             SongWordListener.prepare(applicationContext)
         }
@@ -399,6 +445,7 @@ class FastVoiceService : Service() {
         }
 
         acquireSafeWakeLock()
+        registerPlaybackMonitor()
         ensureBenchmark().register(this)
         GeminiMultiTaskBench.registerReceiver(this)
         activeInstance = this
@@ -432,7 +479,8 @@ class FastVoiceService : Service() {
         WakeGate.stop()
         SongWordListener.stop()
         benchmark?.unregister(this)
-        destroyRecognizer()
+        unregisterPlaybackMonitor()
+        destroyRecognizer(keepSilence = false)
         releaseSafeWakeLock()
         notifyUi()
         super.onDestroy()
@@ -464,6 +512,9 @@ class FastVoiceService : Service() {
 
     fun reloadIndex() {
         voiceIndex = TwoStepCommands.buildVoiceIndex(this)
+        if (WorkflowDisambiguator.refreshIfAppsChanged(applicationContext)) {
+            GeminiLiveVoiceSession.onInstalledAppsChanged()
+        }
     }
 
     private fun notifyUi(force: Boolean = true) {
@@ -508,7 +559,7 @@ class FastVoiceService : Service() {
                 consumedWordCount = 0
                 lastConsumedTwoStep = null
                 cnn?.stop()
-                destroyRecognizer()
+                destroyRecognizer(keepSilence = false)
                 engineLabel = if (GeminiLiveVoiceSession.isActive) "gemini-4-live" else "gemini-teach"
                 Log.i(TAG, "Local mic paused -> Gemini Teach owns audio")
                 notifyUi(force = true)
@@ -582,8 +633,9 @@ class FastVoiceService : Service() {
 
     private fun buildSilentNotification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
+        runCatching { nm.deleteNotificationChannel("fastvoice_silent_v1") }
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-            val ch = NotificationChannel(CHANNEL_ID, "FastVoice Engine", NotificationManager.IMPORTANCE_MIN).apply {
+            val ch = NotificationChannel(CHANNEL_ID, "LLFHS Engine", NotificationManager.IMPORTANCE_MIN).apply {
                 setSound(null, null)
                 enableVibration(false)
                 enableLights(false)
@@ -598,10 +650,11 @@ class FastVoiceService : Service() {
             PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("2-Step Voice")
+            .setSmallIcon(com.selfpatch.app.R.drawable.ic_llfhs_foreground)
+            .setContentTitle("LLFHS")
             .setContentText("Bare-metal listener active")
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setContentIntent(pi)
@@ -689,13 +742,166 @@ class FastVoiceService : Service() {
         }
     }
 
-    private fun destroyRecognizer() {
+    private fun hasMediaPlaybackConfig(configs: List<AudioPlaybackConfiguration>?): Boolean {
+        if (configs.isNullOrEmpty()) return false
+        return configs.any { cfg ->
+            val attrs = cfg.audioAttributes
+            val u = attrs.usage
+            (u == AudioAttributes.USAGE_MEDIA || u == AudioAttributes.USAGE_GAME) &&
+                attrs.contentType != AudioAttributes.CONTENT_TYPE_SONIFICATION
+        }
+    }
+
+    private fun registerPlaybackMonitor() {
+        if (playbackCallback != null) return
+        val am = getSystemService(AudioManager::class.java) ?: return
+        externalMediaPlaying = am.isMusicActive
+        val cb = object : AudioManager.AudioPlaybackCallback() {
+            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+                val hasMedia = hasMediaPlaybackConfig(configs) && am.isMusicActive
+                if (hasMedia) {
+                    mainHandler.removeCallbacks(externalMediaIdleRunnable)
+                    if (!externalMediaPlaying && !mediaConfirmPending) {
+                        mediaConfirmPending = true
+                        mainHandler.postDelayed(externalMediaConfirmRunnable, 650L)
+                    }
+                } else if (!am.isMusicActive) {
+                    mainHandler.removeCallbacks(externalMediaConfirmRunnable)
+                    mediaConfirmPending = false
+                    if (externalMediaPlaying) {
+                        mainHandler.removeCallbacks(externalMediaIdleRunnable)
+                        mainHandler.postDelayed(externalMediaIdleRunnable, 900L)
+                    }
+                }
+            }
+        }
+        runCatching {
+            am.registerAudioPlaybackCallback(cb, mainHandler)
+            playbackCallback = cb
+        }
+    }
+
+    private fun unregisterPlaybackMonitor() {
+        mainHandler.removeCallbacks(externalMediaConfirmRunnable)
+        mainHandler.removeCallbacks(externalMediaIdleRunnable)
+        mediaConfirmPending = false
+        val cb = playbackCallback ?: return
+        playbackCallback = null
+        runCatching { getSystemService(AudioManager::class.java)?.unregisterAudioPlaybackCallback(cb) }
+    }
+
+    private fun collectRecognitionServicePackages(): Set<String> {
+        val pkgs = LinkedHashSet<String>()
+        runCatching {
+            val cur = Settings.Secure.getString(contentResolver, "voice_recognition_service").orEmpty()
+            val pkg = cur.substringBefore('/').trim()
+            if (pkg.isNotEmpty() && pkg != packageName) pkgs.add(pkg)
+        }
+        runCatching {
+            val services = packageManager.queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
+            for (ri in services) {
+                val p = ri.serviceInfo?.packageName?.trim().orEmpty()
+                if (p.isNotEmpty() && p != packageName) pkgs.add(p)
+            }
+        }
+        for (known in arrayOf("com.google.android.tts", "com.google.android.as", "com.google.android.googlequicksearchbox")) {
+            if (runCatching { packageManager.getPackageInfo(known, 0); true }.getOrDefault(false)) {
+                pkgs.add(known)
+            }
+        }
+        return pkgs
+    }
+
+    private fun silenceRecognitionProvidersViaShizuku() {
+        if (srProvidersSilenced || srSilenceInFlight) return
+        if (!ShizukuShell.isReady()) return
+        srSilenceInFlight = true
+        try {
+            val pkgs = collectRecognitionServicePackages()
+            if (pkgs.isEmpty()) return
+            var anyOk = false
+            for (pkg in pkgs) {
+                val ok = ShizukuShell.runFast(
+                    "cmd appops set $pkg PLAY_AUDIO ignore; " +
+                        "cmd appops set $pkg TAKE_AUDIO_FOCUS ignore; " +
+                        "cmd appops set $pkg VIBRATE ignore"
+                )
+                if (ok) anyOk = true
+            }
+            if (anyOk) {
+                srProvidersSilenced = true
+                Log.i(TAG, "SR-SILENCE appops active for ${pkgs.joinToString(",")}")
+                mainHandler.post { releaseSrSilence() }
+            }
+        } finally {
+            srSilenceInFlight = false
+        }
+    }
+
+    private fun acquireSrSilence() {
+        if (srProvidersSilenced) return
+        if (!srSilenceInFlight && ShizukuShell.isReady()) {
+            warmPool.execute { silenceRecognitionProvidersViaShizuku() }
+        }
+        val am = getSystemService(AudioManager::class.java) ?: return
+        runCatching {
+            if (!am.isStreamMute(AudioManager.STREAM_NOTIFICATION)) {
+                am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0)
+                srMutedNotif = true
+            }
+        }
+        runCatching {
+            if (!am.isStreamMute(AudioManager.STREAM_SYSTEM)) {
+                am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
+                srMutedSystem = true
+            }
+        }
+        runCatching {
+            if (!am.isStreamMute(AudioManager.STREAM_ACCESSIBILITY)) {
+                am.adjustStreamVolume(AudioManager.STREAM_ACCESSIBILITY, AudioManager.ADJUST_MUTE, 0)
+                srMutedA11y = true
+            }
+        }
+        // Never mute STREAM_MUSIC on continuous listening; SR beeps use notification/system streams,
+        // and muting music silences Gemini voice prompts and leaves media muted across reinstalls.
+        if (srMutedMusic) restoreMusicStreamOnly()
+    }
+
+    private fun restoreMusicStreamOnly() {
+        if (!srMutedMusic) return
+        srMutedMusic = false
+        val am = getSystemService(AudioManager::class.java) ?: return
+        runCatching { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0) }
+    }
+
+    private fun releaseSrSilence() {
+        mainHandler.removeCallbacks(externalMediaConfirmRunnable)
+        mainHandler.removeCallbacks(externalMediaIdleRunnable)
+        mediaConfirmPending = false
+        val am = getSystemService(AudioManager::class.java)
+        if (srMutedNotif) {
+            srMutedNotif = false
+            runCatching { am?.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0) }
+        }
+        if (srMutedSystem) {
+            srMutedSystem = false
+            runCatching { am?.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0) }
+        }
+        if (srMutedA11y) {
+            srMutedA11y = false
+            runCatching { am?.adjustStreamVolume(AudioManager.STREAM_ACCESSIBILITY, AudioManager.ADJUST_UNMUTE, 0) }
+        }
+        restoreMusicStreamOnly()
+    }
+
+    private fun destroyRecognizer(keepSilence: Boolean = false) {
         val r = recognizer
         recognizer = null
         if (r != null) {
             runCatching { r.cancel() }
             runCatching { r.destroy() }
         }
+        if (!keepSilence) releaseSrSilence()
     }
 
     private fun startListeningInternal() {
@@ -710,13 +916,14 @@ class FastVoiceService : Service() {
         cancelGuidedFastTrigger()
 
         runCatching {
+            acquireSrSilence()
             listeningNow = true
             r.startListening(buildRecognitionIntent(prof))
         }.onFailure { err ->
             listeningNow = false
             lastError = "startListening err: ${err.message}"
             Log.w(TAG, lastError)
-            destroyRecognizer()
+            destroyRecognizer(keepSilence = true)
             scheduleRestart(400L)
         }
     }
@@ -790,7 +997,7 @@ class FastVoiceService : Service() {
 
         // Hot actions run locally, reasoning goes to Gemini
         if (forcedCallback == null) {
-            dispatchCommand(effective, isPartial)
+            dispatchCommand(effective, isPartial, candidates, tEntryNs)
             notifyUi(force = !isPartial)
             return
         }
@@ -977,35 +1184,231 @@ class FastVoiceService : Service() {
     private val chainWords = Regex("\\b(then|and|if|otherwise|calculate|after|phir|aur)\\b")
     private val commandVerbs = setOf(
         "open", "go", "set", "search", "play", "turn", "click", "tap", "scroll", "type",
-        "send", "call", "find", "show", "take", "close", "check", "read", "calculate"
+        "send", "call", "find", "show", "take", "close", "check", "read", "calculate",
+        "add", "plus", "minus", "multiply", "divide", "sum"
     )
 
-    private fun dispatchCommand(text: String, isPartial: Boolean) {
+    private fun dispatchCommand(
+        text: String,
+        isPartial: Boolean,
+        candidates: List<String> = listOf(text),
+        speechEndNs: Long = SystemClock.elapsedRealtimeNanos()
+    ) {
+        val rawIndic = WorkflowDisambiguator.normalizePreserveIndic(text)
+
+        // Active disambiguation reply lane: captures even 1-word Hindi/English answers ("Brave", "क्रोम")
+        if (WorkflowDisambiguator.isAwaitingReply()) {
+            if (rawIndic.length < 2) return
+            if (isPartial && rawIndic == lastUnmatchedPartialNorm && unmatchedStableRunnable != null) return
+            cancelUnmatchedFastTrigger()
+            val replyWaitMs = if (!isPartial) 0L else 650L
+            val replyRunnable = Runnable {
+                unmatchedStableRunnable = null
+                if (destroyed || !isRunning || liveMicPaused || !WorkflowDisambiguator.isAwaitingReply()) return@Runnable
+                if (isPartial) {
+                    partialHandled = true
+                    listeningNow = false
+                    runCatching { recognizer?.cancel() }
+                    scheduleRestart(20L)
+                }
+                if (WorkflowDisambiguator.isCancelReply(rawIndic)) {
+                    Log.i(TAG, "DISAMBIG cancelled by user ('$rawIndic')")
+                    GeminiLearnerService.cancelSession(stopLive = true, speakFeedback = false)
+                } else {
+                    Log.i(TAG, "DISAMBIG REPLY -> '$rawIndic'")
+                    GeminiLiveVoiceSession.sendDisambiguationReply(rawIndic)
+                }
+            }
+            lastUnmatchedPartialNorm = rawIndic
+            unmatchedStableRunnable = replyRunnable
+            if (replyWaitMs == 0L) replyRunnable.run() else mainHandler.postDelayed(replyRunnable, replyWaitMs)
+            return
+        }
+
+        // Active voice-teaching lane: captures step-by-step Hindi/Hinglish/English guidance until user says save/done
+        if (WorkflowTeachController.isTeaching()) {
+            if (rawIndic.length < 2) return
+            if (GeminiLiveVoiceSession.isToolInFlight()) return
+            if (isPartial && rawIndic == lastUnmatchedPartialNorm && unmatchedStableRunnable != null) return
+            cancelUnmatchedFastTrigger()
+            val teachWaitMs = when {
+                !isPartial -> 0L
+                WorkflowDisambiguator.isIncompletePartial(rawIndic) -> 1400L
+                else -> 1050L
+            }
+            val teachRunnable = Runnable {
+                unmatchedStableRunnable = null
+                if (destroyed || !isRunning || liveMicPaused || !WorkflowTeachController.isTeaching() ||
+                    GeminiLiveVoiceSession.isToolInFlight()
+                ) return@Runnable
+                if (isPartial) {
+                    partialHandled = true
+                    listeningNow = false
+                    runCatching { recognizer?.cancel() }
+                    scheduleRestart(20L)
+                }
+                when {
+                    WorkflowTeachController.isCancelPhrase(rawIndic) -> {
+                        Log.i(TAG, "TEACH cancelled by user ('$rawIndic')")
+                        GeminiLearnerService.cancelSession(stopLive = true, speakFeedback = false)
+                    }
+                    WorkflowTeachController.isFinishPhrase(rawIndic) -> {
+                        Log.i(TAG, "TEACH finish/save -> '$rawIndic'")
+                        GeminiLiveVoiceSession.sendTeachFinish()
+                    }
+                    WorkflowTeachController.isUndoPhrase(rawIndic) -> {
+                        Log.i(TAG, "TEACH undo -> '$rawIndic'")
+                        GeminiLiveVoiceSession.sendTeachUndo()
+                    }
+                    else -> {
+                        Log.i(TAG, "TEACH STEP -> '$rawIndic'")
+                        GeminiLiveVoiceSession.sendTeachStep(rawIndic)
+                    }
+                }
+            }
+            lastUnmatchedPartialNorm = rawIndic
+            unmatchedStableRunnable = teachRunnable
+            if (teachWaitMs == 0L) teachRunnable.run() else mainHandler.postDelayed(teachRunnable, teachWaitMs)
+            return
+        }
+
+        // Active natural Voice Chat lane ("hello gemini" -> free back-and-forth voice conversation + actions)
+        if (WorkflowVoiceChat.isChatActive()) {
+            if (rawIndic.length < 2) return
+            if (GeminiLiveVoiceSession.isToolInFlight()) return
+            if (isPartial && rawIndic == lastUnmatchedPartialNorm && unmatchedStableRunnable != null) return
+            cancelUnmatchedFastTrigger()
+            val chatWaitMs = when {
+                !isPartial -> 0L
+                WorkflowDisambiguator.isIncompletePartial(rawIndic) -> 1350L
+                else -> 950L
+            }
+            val chatRunnable = Runnable {
+                unmatchedStableRunnable = null
+                if (destroyed || !isRunning || liveMicPaused || !WorkflowVoiceChat.isChatActive() ||
+                    GeminiLiveVoiceSession.isToolInFlight()
+                ) return@Runnable
+                if (isPartial) {
+                    partialHandled = true
+                    listeningNow = false
+                    runCatching { recognizer?.cancel() }
+                    scheduleRestart(20L)
+                }
+                if (WorkflowVoiceChat.isExitPhrase(rawIndic)) {
+                    Log.i(TAG, "VOICE-CHAT exited by user ('$rawIndic')")
+                    GeminiLiveVoiceSession.endVoiceChat()
+                } else {
+                    Log.i(TAG, "VOICE-CHAT TURN -> '$rawIndic'")
+                    GeminiLiveVoiceSession.sendVoiceChatTurn(rawIndic)
+                }
+            }
+            lastUnmatchedPartialNorm = rawIndic
+            unmatchedStableRunnable = chatRunnable
+            if (chatWaitMs == 0L) chatRunnable.run() else mainHandler.postDelayed(chatRunnable, chatWaitMs)
+            return
+        }
+
+        // Wake phrase into natural Voice Chat ("hello gemini", "hey gemini", "suno gemini", etc.)
+        if (WorkflowVoiceChat.isWakePhrase(rawIndic)) {
+            if (isPartial && rawIndic == lastUnmatchedPartialNorm && unmatchedStableRunnable != null) return
+            cancelUnmatchedFastTrigger()
+            val wakeWaitMs = when {
+                !isPartial -> 0L
+                WorkflowDisambiguator.isIncompletePartial(rawIndic) -> 1200L
+                else -> 650L
+            }
+            val wakeRunnable = Runnable {
+                unmatchedStableRunnable = null
+                if (destroyed || !isRunning || liveMicPaused || WorkflowVoiceChat.isChatActive()) return@Runnable
+                if (isPartial) {
+                    partialHandled = true
+                    listeningNow = false
+                    runCatching { recognizer?.cancel() }
+                    scheduleRestart(20L)
+                }
+                Log.i(TAG, "VOICE-CHAT WAKE -> '$rawIndic'")
+                GeminiLiveVoiceSession.startVoiceChat(applicationContext, rawIndic)
+            }
+            lastUnmatchedPartialNorm = rawIndic
+            unmatchedStableRunnable = wakeRunnable
+            if (wakeWaitMs == 0L) wakeRunnable.run() else mainHandler.postDelayed(wakeRunnable, wakeWaitMs)
+            return
+        }
+
+        // Post-task user failure feedback ("galat", "nahi hua", "main sikhata hun") -> launch teach loop for last task
+        val recentTask = lastGeminiTaskPhrase
+        if (recentTask.isNotBlank() &&
+            (SystemClock.elapsedRealtime() - lastGeminiTaskAtMs) < 30_000L &&
+            WorkflowTeachController.isUserFailureOrTeachPhrase(rawIndic)
+        ) {
+            if (isPartial && rawIndic == lastUnmatchedPartialNorm && unmatchedStableRunnable != null) return
+            cancelUnmatchedFastTrigger()
+            val fbWaitMs = if (!isPartial) 0L else 550L
+            val fbRunnable = Runnable {
+                unmatchedStableRunnable = null
+                if (destroyed || !isRunning || liveMicPaused || WorkflowTeachController.isTeaching()) return@Runnable
+                if (isPartial) {
+                    partialHandled = true
+                    listeningNow = false
+                    runCatching { recognizer?.cancel() }
+                    scheduleRestart(20L)
+                }
+                lastGeminiTaskPhrase = ""
+                Log.i(TAG, "TEACH triggered by user feedback '$rawIndic' -> '$recentTask'")
+                GeminiLiveVoiceSession.startManualTeachForLastTask(applicationContext, recentTask)
+            }
+            lastUnmatchedPartialNorm = rawIndic
+            unmatchedStableRunnable = fbRunnable
+            if (fbWaitMs == 0L) fbRunnable.run() else mainHandler.postDelayed(fbRunnable, fbWaitMs)
+            return
+        }
+
+        val hasDevanagari = WorkflowDisambiguator.containsDevanagari(rawIndic)
         val words = TwoStepCommands.tokenizeSpoken(text)
         if (words.size < consumedWordCount) consumedWordCount = 0
-        val seg = words.drop(consumedWordCount).dropWhile { it == "then" || it == "and" }.joinToString(" ")
-        if (isPartial && seg == lastUnmatchedPartialNorm && unmatchedStableRunnable != null) return
+        val consumedPrefix = if (consumedWordCount > 0) words.take(consumedWordCount).joinToString(" ") else ""
+        val asciiSeg = words.drop(consumedWordCount).dropWhile { it == "then" || it == "and" }.joinToString(" ")
+        val seg = if (hasDevanagari) rawIndic else asciiSeg
+        val geminiSeg = if (hasDevanagari || (consumedWordCount == 0 && WorkflowDisambiguator.hasPreservedPunctuation(rawIndic))) {
+            rawIndic
+        } else {
+            seg
+        }
+        if (isPartial && geminiSeg == lastUnmatchedPartialNorm && unmatchedStableRunnable != null) return
         cancelUnmatchedFastTrigger()
-        if (seg.length < 3) return
+        if (geminiSeg.length < 3) return
 
-        val chain = chainWords.containsMatchIn(seg)
-        val hit = if (chain) null else TwoStepCommands.matchTailO1(voiceIndex, seg.split(' '), 0, false)
+        val chain = !hasDevanagari && chainWords.containsMatchIn(seg)
+        val hit = if (hasDevanagari || chain) null else TwoStepCommands.matchTailO1(voiceIndex, seg.split(' '), 0, false)
             ?.takeIf { it.matchedPhrase == seg }
-        val plan = if (hit != null) null else LocalChainPlanner.plan(seg)?.takeIf { it.mid.isEmpty() && it.head.isNotEmpty() }
+        val rawPlan = if (hasDevanagari || hit != null) null else LocalChainPlanner.plan(seg)?.takeIf { it.mid.isEmpty() && it.head.isNotEmpty() }
+        val needsBrowserDisambig = rawPlan != null &&
+            rawPlan.head.any { it.startsWith("U:") && !it.contains('|') } &&
+            WorkflowPreferenceStore.get("OPEN_WEBSITE") == null &&
+            WorkflowDisambiguator.hasMultipleBrowsers(applicationContext)
+        val plan = if (needsBrowserDisambig) null else rawPlan
         val appHint = if (consumedWordCount > 0) {
             lastConsumedTwoStep?.item?.let { it.pkgName.ifBlank { it.name } }.orEmpty()
         } else ""
-        val reflex = if (chain || hit != null || plan != null) null
+        val rawReflex = if (hasDevanagari || chain || hit != null || plan != null) null
             else HotDomReflex.matchAction(seg, allowFuzzy = !isPartial, contextAppHint = appHint)
+        val needsSearchDisambig = rawReflex is HotDomReflex.ReflexAction.WriteOrSearch &&
+            rawReflex.isSearch &&
+            rawReflex.appHint.isBlank() &&
+            WorkflowPreferenceStore.get("WEB_SEARCH") == null &&
+            WorkflowDisambiguator.hasMultipleBrowsers(applicationContext)
+        val reflex = if (needsSearchDisambig) null else rawReflex
         val typing = reflex is HotDomReflex.ReflexAction.WriteOrSearch || reflex is HotDomReflex.ReflexAction.TypeText
 
         val waitMs = when {
             !isPartial -> 0L
-            seg.endsWith(" then") || seg.endsWith(" and") -> 750L
+            seg.endsWith(" then") || seg.endsWith(" and") -> 950L
             hit != null -> if (hit.item.kind == TwoStepKind.ON_OFF) 0L else 60L
             reflex != null && !typing -> 60L
             plan != null && plan.head.all { it == "H" || it == "B" } -> 40L
-            else -> 320L
+            plan != null || typing -> 380L
+            WorkflowDisambiguator.isIncompletePartial(geminiSeg) -> 1400L
+            else -> 900L
         }
 
         val r = Runnable {
@@ -1013,7 +1416,8 @@ class FastVoiceService : Service() {
             if (destroyed || !isRunning || liveMicPaused) return@Runnable
             val stop = seg == "stop" || seg == "cancel"
             val hot = hit != null || plan != null || reflex != null
-            if (!hot && !stop && (!seg.contains(' ') ||
+            val semanticHindi = WorkflowDisambiguator.isHindiOrSemanticCommand(geminiSeg)
+            if (!hot && !stop && !semanticHindi && (!seg.contains(' ') ||
                     (seg.substringBefore(' ') !in commandVerbs && !TaskIntentFilter.isLikelyTask(applicationContext, seg)))
             ) return@Runnable
             if (GeminiLearnerService.isSessionActive()) GeminiLearnerService.cancelSession()
@@ -1023,7 +1427,11 @@ class FastVoiceService : Service() {
                 plan != null -> {
                     consumedWordCount = words.size
                     Log.i(TAG, "HOT-CHAIN '$seg' ${plan.head}")
-                    if (plan.head.any { it.startsWith("Q:brave youtube|") }) enterMediaHold("play-rule '$seg'")
+                    val entersBraveMediaHold = plan.head.any {
+                        it.startsWith("Q:brave youtube|") ||
+                            (it.startsWith("Q:song|") && WorkflowPreferenceStore.isBraveYoutubeSongPref())
+                    }
+                    if (entersBraveMediaHold) enterMediaHold("play-rule '$seg'")
                     execPool.execute { kotlinx.coroutines.runBlocking { LocalChainPlanner.execute(plan.head) } }
                 }
                 reflex != null -> tryFireHotDomReflex(seg, seg, words.size, t0, !isPartial, null, appHint)
@@ -1035,13 +1443,24 @@ class FastVoiceService : Service() {
                         scheduleRestart(20L)
                     }
                     if (!stop) {
-                        Log.i(TAG, "GEMINI TASK '$seg'")
-                        GeminiLearnerService.runTask(applicationContext, seg)
+                        IntentContextBus.recordVoiceInput(
+                            primary = text,
+                            candidates = candidates,
+                            alreadyExecutedPrefix = consumedPrefix,
+                            remainingTail = geminiSeg,
+                            appHint = appHint,
+                            isPartial = isPartial,
+                            speechEndNs = speechEndNs
+                        )
+                        lastGeminiTaskPhrase = geminiSeg
+                        lastGeminiTaskAtMs = SystemClock.elapsedRealtime()
+                        Log.i(TAG, "GEMINI TASK '$geminiSeg'")
+                        GeminiLearnerService.runTask(applicationContext, geminiSeg)
                     }
                 }
             }
         }
-        lastUnmatchedPartialNorm = seg
+        lastUnmatchedPartialNorm = geminiSeg
         unmatchedStableRunnable = r
         if (waitMs == 0L) r.run() else mainHandler.postDelayed(r, waitMs)
     }
@@ -1469,12 +1888,14 @@ class FastVoiceService : Service() {
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
+            consecutiveSrErrors = 0
             if (partialHandled) return
             val list = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return
             if (list.isNotEmpty()) handleHypotheses(list, isPartial = true)
         }
 
         override fun onResults(results: Bundle?) {
+            consecutiveSrErrors = 0
             listeningNow = false
             cancelUnmatchedFastTrigger()
             cancelGuidedFastTrigger()
@@ -1491,37 +1912,38 @@ class FastVoiceService : Service() {
             if (partialHandled) return
             consumedWordCount = 0
             if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                consecutiveSrErrors = 0
                 scheduleRestart(25L)
                 return
             }
 
             val prof = currentProfile()
-            Log.w(TAG, "SpeechRecognizer error=$error on ${prof.label}")
+            consecutiveSrErrors++
+            Log.w(TAG, "SpeechRecognizer error=$error (#$consecutiveSrErrors) on ${prof.label}")
 
-            if (error == 12 || error == 13 || error == 14) {
+            if (error == 12 || error == 13 || error == 14 || consecutiveSrErrors >= 3) {
                 if (prof.onDevice && !modelDownloadRequested && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     modelDownloadRequested = true
                     runCatching {
                         recognizer?.triggerModelDownload(buildRecognitionIntent(prof))
                     }
                 }
-                if (profileIdx < profiles.lastIndex) {
-                    profileIdx++
-                    destroyRecognizer()
-                    scheduleRestart(150L)
-                    return
-                }
+                consecutiveSrErrors = 0
+                profileIdx = (profileIdx + 1) % profiles.size
+                destroyRecognizer(keepSilence = true)
+                scheduleRestart(150L)
+                return
             }
 
             if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_AUDIO) {
-                destroyRecognizer()
+                destroyRecognizer(keepSilence = true)
                 scheduleRestart(450L)
                 return
             }
 
             lastError = "SR err $error"
             notifyUi()
-            destroyRecognizer()
+            destroyRecognizer(keepSilence = true)
             scheduleRestart(800L)
         }
 

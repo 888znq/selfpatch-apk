@@ -3,7 +3,6 @@ package com.selfpatch.app.wallpaper
 import android.app.Activity
 import android.app.WallpaperManager
 import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -12,18 +11,12 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.GLES20
 import android.opengl.GLUtils
-import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import android.os.VibrationEffect
-import android.os.Vibrator
 import android.service.wallpaper.WallpaperService
 import android.util.Log
 import android.view.SurfaceHolder
@@ -95,12 +88,9 @@ class BlackHoleWallpaper : WallpaperService() {
     private inner class Hole : Engine() {
         @Volatile private var running = false
         @Volatile private var swipe = 0.5f
-        @Volatile private var feel = false
         private var w = 0
         private var h = 0
         private var thread: Thread? = null
-        private var rumble: AudioTrack? = null
-        private val vib by lazy { getSystemService(Context.VIBRATOR_SERVICE) as Vibrator }
         private val quadBuf = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
         override fun onSurfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -111,58 +101,20 @@ class BlackHoleWallpaper : WallpaperService() {
         }
         override fun onVisibilityChanged(visible: Boolean) { if (visible) start() else stop() }
         override fun onSurfaceDestroyed(holder: SurfaceHolder) { stop(); w = 0 }
-        override fun onDestroy() { stop(); rumble?.release(); rumble = null; super.onDestroy() }
+        override fun onDestroy() { stop(); super.onDestroy() }
         override fun onOffsetsChanged(x: Float, y: Float, xs: Float, ys: Float, xp: Int, yp: Int) { swipe = x }
-        override fun onCommand(action: String?, x: Int, y: Int, z: Int, extras: Bundle?, resultRequested: Boolean): Bundle? {
-            if (action == WallpaperManager.COMMAND_TAP) {
-                feel = !feel
-                if (!feel) vib.cancel()
-                sound()
-            }
-            return null
-        }
+        override fun onCommand(action: String?, x: Int, y: Int, z: Int, extras: Bundle?, resultRequested: Boolean): Bundle? = null
 
         private fun start() {
             if (running || w == 0) return
             running = true
             thread = Thread({ runCatching { render() }.onFailure { Log.e(TAG, "blackhole wallpaper", it) } }, "BlackHole").apply { start() }
-            sound()
         }
 
         private fun stop() {
             running = false
             thread?.join()
             thread = null
-            rumble?.pause()
-            vib.cancel()
-        }
-
-        private fun sound() {
-            if (feel && running) (rumble ?: makeRumble().also { rumble = it }).play() else rumble?.pause()
-        }
-
-        private fun makeRumble(): AudioTrack {
-            val rate = 22050
-            val pcm = ShortArray(rate * 10) { i ->
-                val t = 2.0 * PI * i / rate
-                ((sin(t * 69.0) * .5 + sin(t * 69.6) * .5 + sin(t * 138.0) * .18) * .45 * 32767).toInt().toShort()
-            }
-            return AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
-                .setAudioFormat(AudioFormat.Builder().setSampleRate(rate)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                .setTransferMode(AudioTrack.MODE_STATIC)
-                .setBufferSizeInBytes(pcm.size * 2)
-                .build()
-                .apply { write(pcm, 0, pcm.size); setLoopPoints(0, pcm.size, -1); setVolume(.36f) }
-        }
-
-        @Suppress("DEPRECATION")
-        private fun buzz(vararg pattern: Long) {
-            if (!feel) return
-            val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build()
-            if (Build.VERSION.SDK_INT >= 26) vib.vibrate(VibrationEffect.createWaveform(pattern, -1), attrs)
-            else vib.vibrate(pattern, -1)
         }
 
         private fun program(vs: String, fs: String): Int {
@@ -273,8 +225,6 @@ class BlackHoleWallpaper : WallpaperService() {
             val clockTex = texture()
             val m = Matrix()
             var shown = ""
-            var sec = -1
-            var banged = false
 
             while (running) {
                 val began = SystemClock.elapsedRealtime()
@@ -343,21 +293,6 @@ class BlackHoleWallpaper : WallpaperService() {
                 val top = h * .07f
                 quad(clockTex, rect((w - cw) / 2, top, (w + cw) / 2, top + cw / 4), 1f, alphaLoc)
                 swap()
-
-                if (bang > 0) {
-                    if (!banged) {
-                        banged = true
-                        buzz(0, 250, 90, 400, 90, 600)
-                        rumble?.setVolume(1f)
-                    }
-                } else {
-                    if (banged) { banged = false; rumble?.setVolume(.36f) }
-                    val whole = ceil(left).toInt()
-                    if (whole != sec) {
-                        sec = whole
-                        if (whole <= 10) buzz(0, 60) else if (whole % 3 == 0) buzz(0, 20)
-                    }
-                }
                 Thread.sleep(max(1L, 33L - (SystemClock.elapsedRealtime() - began)))
             }
         }

@@ -19,6 +19,10 @@ import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
+import com.selfpatch.app.context.ContextWireEmitter
+import com.selfpatch.app.context.IntentContextBus
+import com.selfpatch.app.context.LiveDomIndex
+import com.selfpatch.app.context.PerceptionAssembler
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
@@ -111,6 +115,8 @@ object GeminiLiveVoiceSession {
     @Volatile var onBenchTurnComplete: ((elapsedFromTxMs: Long) -> Unit)? = null
     /** Per-hop latency split: geminiMs = wait for Gemini's reply, execMs = opcode execution, settleMs = UI settle wait. */
     @Volatile var onBenchLatency: ((geminiMs: Long, execMs: Long, settleMs: Long) -> Unit)? = null
+    /** Per-hop 5-layer FlatBuffers perception telemetry metrics. */
+    @Volatile var onBenchPerceptMetrics: ((domUs: Int, ocrUs: Int, telUs: Int, histUs: Int, packUs: Int, wireUs: Int, ocrFused: Int, bytes: Int) -> Unit)? = null
     @Volatile private var lastIrTxElapsedMs: Long = 0L
     @Volatile private var lastToolRespSentMs: Long = 0L
     @Volatile private var turnSettleMs: Long = 0L
@@ -180,6 +186,8 @@ object GeminiLiveVoiceSession {
     private val failedAppCache = ConcurrentHashMap<String, Long>()
     // Turn epoch: bumped on every new task / guided turn / session end. Packets carry G:n, tool calls echo g=n.
     private val taskGen = AtomicLong(0L)
+    @Volatile private var wsMinGen = -1L
+    @Volatile private var activeHopGen = -1L
     @Volatile private var directShortcutGen = -1L
     @Volatile private var lastServerMsgAtMs = 0L
     private val DIRECT_OPS = setOf(SystemOp.APP_SEARCH, SystemOp.MAPS_ROUTE, SystemOp.MAPS_SEARCH, SystemOp.OPEN_URL)
@@ -322,6 +330,24 @@ object GeminiLiveVoiceSession {
     @Volatile private var lastOutAudioChunkMs = 0L
     @Volatile private var lastActivityAtMs = 0L
     private val totalOutFramesWritten = AtomicLong(0L)
+    @Volatile private var allowDisambigAudio = false
+    private val disambigAudioChunks = AtomicLong(0L)
+    private var disambigAudioDoneRunnable: Runnable? = null
+    private val turnHadToolCall = AtomicBoolean(false)
+    private val audioTrackLock = Any()
+    @Volatile private var pendingVoiceFallbackText: String = ""
+    @Volatile private var recycleAfterVoiceDone: Boolean = false
+    @Volatile private var pendingManualTeachPhrase: String? = null
+    @Volatile private var pendingTeachFinishSave: Boolean = false
+    @Volatile private var turnFailGen: Long = -1L
+    @Volatile private var turnFailCount: Int = 0
+    @Volatile private var lastFailedReason: String = ""
+    @Volatile private var loopTeachPromptedGen: Long = -1L
+    @Volatile private var turnHopGen: Long = -1L
+    @Volatile private var turnHopCount: Int = 0
+    @Volatile private var lastTeachGuidance: String = ""
+    @Volatile private var voicePromptRespSentAtMs: Long = 0L
+    @Volatile private var pendingVoiceChatPrompt: String? = null
     private val standbyWarmRunnable = Runnable {
         val ctx = appCtx ?: return@Runnable
         val key = currentApiKey.ifBlank { CommandRegistry.effectiveGeminiKey() }
@@ -331,14 +357,31 @@ object GeminiLiveVoiceSession {
     }
     fun ownsAudioMic(): Boolean = isActive && !TEXT_OPCODE_IR_MODE
 
+    fun isToolInFlight(): Boolean = inFlightCalls.get() > 0L || allowDisambigAudio
+
     fun isTextIrActive(): Boolean = TEXT_OPCODE_IR_MODE && isActive && running.get() && currentWs != null
 
     /**
      * Returns the live WebSocket straight back to 0ms hot-standby without closing TCP/TLS
      * so the next unseen task fires instantaneously with zero reconnect handshake.
      */
+    fun onInstalledAppsChanged() {
+        if (inStandby && !isActive && running.get()) {
+            Log.i(TAG, "Installed apps changed -> recycling standby WS to refresh Apps & AMBIG_GROUPS")
+            recycleStandbyWs()
+        }
+    }
+
     fun returnToHotStandby() {
         mainHandler.removeCallbacks(idleWatchdogRunnable)
+        recycleAfterVoiceDone = false
+        pendingVoiceFallbackText = ""
+        pendingTeachFinishSave = false
+        finishDisambigAudioAndResumeMic("standby", resumeMic = true)
+        WorkflowDisambiguator.clear()
+        WorkflowTeachController.clear()
+        WorkflowVoiceChat.clear()
+        activeHopGen = -1L
         taskGen.incrementAndGet()
         pendingTail = emptyList()
         tailRunning = false
@@ -367,9 +410,24 @@ object GeminiLiveVoiceSession {
         lastActivityAtMs = SystemClock.elapsedRealtime()
         val gen = taskGen.incrementAndGet()
         scope.launch {
-            val dom = FastAccessibilityActuator.getHotDomFast(maxAgeMs = 1200L, maxElements = 45, buildDump = false)
+            val ctx = appCtx ?: return@launch
             val preSteps = GeminiLearnerService.activeSession?.recordedSteps.orEmpty()
-            val packet = OpcodeIrEngine.compileInputPacket(spokenPhrase, preSteps, dom, gen)
+            val intentSnap = IntentContextBus.buildForTurn(spokenPhrase, IntentContextBus.SRC_GUIDED)
+            val packed = PerceptionAssembler.captureAndPack(
+                ctx = ctx,
+                intent = intentSnap,
+                turnGen = gen,
+                forceFreshDom = false,
+                maxDomElements = 55,
+                allowOcr = true
+            )
+            val emitted = ContextWireEmitter.emitToOpcodeIr(packed.frame, preSteps, gen, packed.loopWarning)
+            PerceptionAssembler.logMetrics(packed, emitted.wireUs)
+            onBenchPerceptMetrics?.invoke(
+                packed.domUs, packed.ocrUs, packed.telUs, packed.histUs,
+                packed.packUs, emitted.wireUs, packed.ocrFusedCount, packed.totalBytes
+            )
+            val packet = WorkflowPreferenceStore.appendPrefsWire(emitted.text)
             val msg = JSONObject().apply {
                 put("clientContent", JSONObject().apply {
                     put("turns", JSONArray().put(JSONObject().apply {
@@ -380,11 +438,263 @@ object GeminiLiveVoiceSession {
                 })
             }
             if (running.get() && ws === currentWs) {
+                if (wsMinGen < 0L) wsMinGen = gen
+                activeHopGen = -1L
+                turnHadToolCall.set(false)
                 lastIrTxElapsedMs = SystemClock.elapsedRealtime()
                 Log.i(TAG, "IR-TX [${packet.length}c] -> $spokenPhrase")
                 runCatching { ws.send(msg.toString()) }
+                sendPackedVisualIfPresent(ws, packed)
                 armTxWatchdog(ws, packet, gen)
             }
+        }
+    }
+
+    /**
+     * Routes the user's spoken disambiguation answer directly over the active hot WebSocket
+     * so Gemini saves the preference via `save_workflow_pref` and executes the pending task in 1 hop.
+     */
+    fun sendDisambiguationReply(spokenReply: String) {
+        finishDisambigAudioAndResumeMic("reply-received", resumeMic = false)
+        val pending = WorkflowDisambiguator.consumeForReply() ?: return
+        if (pending.pendingTask.isNotBlank()) sessionTrigger = pending.pendingTask
+        lastActivityAtMs = SystemClock.elapsedRealtime()
+        val gen = taskGen.incrementAndGet()
+        val packet = WorkflowDisambiguator.formatReplyPacket(spokenReply, pending, gen)
+        val ws = currentWs
+        if (ws != null && running.get() && setupAcked.get()) {
+            val msg = JSONObject().apply {
+                put("clientContent", JSONObject().apply {
+                    put("turns", JSONArray().put(JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", packet)))
+                    }))
+                    put("turnComplete", true)
+                })
+            }
+            if (wsMinGen < 0L) wsMinGen = gen
+            activeHopGen = -1L
+            turnHadToolCall.set(false)
+            lastIrTxElapsedMs = SystemClock.elapsedRealtime()
+            Log.i(TAG, "DISAMBIG-TX [${packet.length}c] intent=${pending.intent} reply='$spokenReply'")
+            runCatching { ws.send(msg.toString()) }
+            armTxWatchdog(ws, packet, gen)
+        } else {
+            val ctx = appCtx ?: return
+            val key = currentApiKey.ifBlank { CommandRegistry.effectiveGeminiKey() }
+            if (key.isBlank()) return
+            resendPacket = packet
+            start(ctx, key, pending.pendingTask, pending.pendingTask, alreadyAnnouncedLocally = false)
+        }
+    }
+
+    /**
+     * Enters natural back-and-forth Gemini Voice Chat ("hello gemini" / "hey gemini")
+     * without launching the Bard app.
+     */
+    fun startVoiceChat(ctx: Context, spokenPrompt: String) {
+        val clean = spokenPrompt.trim().ifBlank { "hello gemini" }
+        pendingVoiceChatPrompt = clean
+        Log.i(TAG, "VOICE-CHAT start requested -> '$clean'")
+        GeminiLearnerService.runTask(ctx.applicationContext, clean)
+    }
+
+    /**
+     * Sends a normal conversational turn while Voice Chat is active and keeps Gemini's
+     * native 24kHz voice open for direct spoken answers (and optional tool execution).
+     */
+    fun sendVoiceChatTurn(utterance: String) {
+        if (!WorkflowVoiceChat.isChatActive()) return
+        WorkflowVoiceChat.touch()
+        sessionTrigger = utterance.trim()
+        finishDisambigAudioAndResumeMic("chat-turn-received", resumeMic = false)
+        lastActivityAtMs = SystemClock.elapsedRealtime()
+        val gen = taskGen.incrementAndGet()
+        scope.launch {
+            val ctx = appCtx ?: return@launch
+            val intentSnap = IntentContextBus.buildForTurn(utterance, IntentContextBus.SRC_GUIDED)
+            val packed = PerceptionAssembler.captureAndPack(
+                ctx = ctx,
+                intent = intentSnap,
+                turnGen = gen,
+                forceFreshDom = false,
+                maxDomElements = 35,
+                allowOcr = false
+            )
+            val emitted = ContextWireEmitter.emitToOpcodeIr(packed.frame, emptyList(), gen, packed.loopWarning)
+            val packet = WorkflowVoiceChat.formatChatTurnPacket(utterance, gen, emitted.text)
+            val ws = currentWs
+            if (ws != null && running.get() && setupAcked.get()) {
+                val msg = JSONObject().apply {
+                    put("clientContent", JSONObject().apply {
+                        put("turns", JSONArray().put(JSONObject().apply {
+                            put("role", "user")
+                            put("parts", JSONArray().put(JSONObject().put("text", packet)))
+                        }))
+                        put("turnComplete", true)
+                    })
+                }
+                if (wsMinGen < 0L) wsMinGen = gen
+                activeHopGen = -1L
+                turnHadToolCall.set(false)
+                prepareDisambigAudioOutput("", recycleOnDone = false)
+                voicePromptRespSentAtMs = SystemClock.elapsedRealtime()
+                lastIrTxElapsedMs = SystemClock.elapsedRealtime()
+                Log.i(TAG, "VOICE-CHAT-TX [${packet.length}c] -> '$utterance'")
+                runCatching { ws.send(msg.toString()) }
+                armTxWatchdog(ws, packet, gen)
+            } else {
+                val key = currentApiKey.ifBlank { CommandRegistry.effectiveGeminiKey() }
+                if (key.isBlank()) return@launch
+                pendingVoiceChatPrompt = utterance
+                start(ctx, key, utterance, utterance, alreadyAnnouncedLocally = false)
+            }
+        }
+    }
+
+    fun endVoiceChat() {
+        WorkflowVoiceChat.clear()
+        finishDisambigAudioAndResumeMic("chat-exit", resumeMic = true)
+        GeminiLearnerService.cancelSession(stopLive = false, speakFeedback = false)
+        recycleStandbyWs()
+    }
+
+    /**
+     * Triggered when user reports a failed/wrong task ("galat", "nahi hua", "main sikhata hun")
+     * so Gemini responds aloud and enters step-by-step teaching for that task.
+     */
+    fun startManualTeachForLastTask(ctx: Context, taskPhrase: String) {
+        val clean = taskPhrase.trim()
+        if (clean.length < 2) return
+        pendingManualTeachPhrase = clean
+        Log.i(TAG, "TEACH manual start requested for '$clean'")
+        GeminiLearnerService.runTask(ctx.applicationContext, clean)
+    }
+
+    /**
+     * Sends a single user-guided teaching instruction or conversational clarification over the active WS,
+     * keeping Gemini's native 24kHz voice open so it can discuss, clarify, or execute smoothly.
+     */
+    fun sendTeachStep(guidance: String) {
+        val cur = WorkflowTeachController.current() ?: return
+        WorkflowTeachController.touch()
+        lastTeachGuidance = guidance.trim()
+        finishDisambigAudioAndResumeMic("teach-step-received", resumeMic = false)
+        lastActivityAtMs = SystemClock.elapsedRealtime()
+        val gen = taskGen.incrementAndGet()
+        scope.launch {
+            val ctx = appCtx ?: return@launch
+            val intentSnap = IntentContextBus.buildForTurn(guidance, IntentContextBus.SRC_GUIDED)
+            val packed = PerceptionAssembler.captureAndPack(
+                ctx = ctx,
+                intent = intentSnap,
+                turnGen = gen,
+                forceFreshDom = true,
+                maxDomElements = 55,
+                allowOcr = true
+            )
+            val emitted = ContextWireEmitter.emitToOpcodeIr(packed.frame, emptyList(), gen, packed.loopWarning)
+            val packet = WorkflowTeachController.formatStepPacket(guidance, cur, gen, emitted.text)
+            val ws = currentWs
+            if (ws != null && running.get() && setupAcked.get()) {
+                val msg = JSONObject().apply {
+                    put("clientContent", JSONObject().apply {
+                        put("turns", JSONArray().put(JSONObject().apply {
+                            put("role", "user")
+                            put("parts", JSONArray().put(JSONObject().put("text", packet)))
+                        }))
+                        put("turnComplete", true)
+                    })
+                }
+                if (wsMinGen < 0L) wsMinGen = gen
+                activeHopGen = -1L
+                turnHadToolCall.set(false)
+                prepareDisambigAudioOutput("", recycleOnDone = false)
+                voicePromptRespSentAtMs = SystemClock.elapsedRealtime()
+                lastIrTxElapsedMs = SystemClock.elapsedRealtime()
+                Log.i(TAG, "TEACH-STEP-TX [${packet.length}c] intent=${cur.intent} guide='$guidance'")
+                runCatching { ws.send(msg.toString()) }
+                sendPackedVisualIfPresent(ws, packed)
+                armTxWatchdog(ws, packet, gen)
+            } else {
+                val key = currentApiKey.ifBlank { CommandRegistry.effectiveGeminiKey() }
+                if (key.isBlank()) return@launch
+                resendPacket = packet
+                start(ctx, key, cur.taskPhrase, cur.taskPhrase, alreadyAnnouncedLocally = false)
+            }
+        }
+    }
+
+    /**
+     * Finalizes the active teaching session so Gemini generalizes & saves the taught workflow permanently
+     * to RAM + local disk + Firebase RTDB, with direct local fallback if the socket is unavailable.
+     */
+    fun sendTeachFinish() {
+        val cur = WorkflowTeachController.current() ?: return
+        finishDisambigAudioAndResumeMic("teach-finish-received", resumeMic = false)
+        lastActivityAtMs = SystemClock.elapsedRealtime()
+        val gen = taskGen.incrementAndGet()
+        val packet = WorkflowTeachController.formatFinishPacket(cur, gen)
+        val ws = currentWs
+        if (ws != null && running.get() && setupAcked.get()) {
+            pendingTeachFinishSave = true
+            val msg = JSONObject().apply {
+                put("clientContent", JSONObject().apply {
+                    put("turns", JSONArray().put(JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", packet)))
+                    }))
+                    put("turnComplete", true)
+                })
+            }
+            if (wsMinGen < 0L) wsMinGen = gen
+            activeHopGen = -1L
+            turnHadToolCall.set(false)
+            lastIrTxElapsedMs = SystemClock.elapsedRealtime()
+            Log.i(TAG, "TEACH-FINISH-TX [${packet.length}c] intent=${cur.intent} ops=${cur.recordedOpcodes.size}")
+            runCatching { ws.send(msg.toString()) }
+            armTxWatchdog(ws, packet, gen)
+        } else {
+            saveTaughtWorkflowFallback("ws_offline")
+        }
+    }
+
+    fun sendTeachUndo() {
+        val removed = WorkflowTeachController.popLastOpcode()
+        finishDisambigAudioAndResumeMic("teach-undo", resumeMic = false)
+        val msg = if (removed != null) "Last step hata diya, ab aage batao" else "Abhi koi step record nahi hua, pehla step batao"
+        Log.i(TAG, "TEACH-UNDO removed=${removed ?: "none"}")
+        GeminiLearnerService.speakDisambiguation(msg)
+    }
+
+    private fun saveTaughtWorkflowFallback(reason: String) {
+        val cur = WorkflowTeachController.current()
+        val ctx = appCtx
+        pendingTeachFinishSave = false
+        WorkflowTeachController.clear()
+        if (cur == null || ctx == null || cur.recordedOpcodes.isEmpty()) {
+            GeminiLearnerService.speakDisambiguation("Koi step save nahi hua") {
+                GeminiLearnerService.cancelSession(stopLive = false, speakFeedback = false)
+                recycleStandbyWs()
+            }
+            return
+        }
+        val opsStr = cur.recordedOpcodes.joinToString(";")
+        val pref = WorkflowPreferenceStore.WorkflowPref(
+            intent = cur.intent,
+            targetPkg = cur.lastTargetPkg,
+            appLabel = cur.lastTargetPkg.substringAfterLast('.').ifBlank { cur.intent },
+            method = "TAUGHT_WORKFLOW",
+            opcodeTemplate = opsStr,
+            notes = "User-taught workflow ($reason)",
+            triggerPhrase = cur.taskPhrase
+        )
+        val saved = WorkflowPreferenceStore.saveAndSync(ctx, pref)
+        Log.i(TAG, "TEACH-FALLBACK-SAVE ($reason) ok=${saved != null} intent=${cur.intent} ops='$opsStr'")
+        TeachOverlayController.flashFastestTask("SAVED: ${cur.intent}", "${cur.recordedOpcodes.size} taught step(s)")
+        GeminiLearnerService.speakDisambiguation("Save ho gaya, aage se yaad rakhunga") {
+            GeminiLearnerService.cancelSession(stopLive = false, speakFeedback = false)
+            recycleStandbyWs()
         }
     }
 
@@ -530,6 +840,15 @@ object GeminiLiveVoiceSession {
 
     fun stop(resumeLocal: Boolean = true, rewarmStandby: Boolean = true) {
         mainHandler.removeCallbacks(idleWatchdogRunnable)
+        recycleAfterVoiceDone = false
+        pendingVoiceFallbackText = ""
+        pendingTeachFinishSave = false
+        finishDisambigAudioAndResumeMic("stop", resumeMic = false)
+        WorkflowDisambiguator.clear()
+        WorkflowTeachController.clear()
+        WorkflowVoiceChat.clear()
+        wsMinGen = -1L
+        activeHopGen = -1L
         taskGen.incrementAndGet()
         mainHandler.removeCallbacks(standbyWarmRunnable)
         running.set(false)
@@ -608,6 +927,8 @@ object GeminiLiveVoiceSession {
                     webSocket.close(1000, "stale")
                     return
                 }
+                wsMinGen = -1L
+                activeHopGen = -1L
                 Log.i(TAG, "Gemini Live WS connected ($model), sending setup...")
                 sendSetupMessage(webSocket, model)
             }
@@ -707,33 +1028,59 @@ object GeminiLiveVoiceSession {
 
     private fun sendSetupMessage(ws: WebSocket, model: String) {
         val (w, h) = FastAccessibilityActuator.screenDimensions()
-        val apps = CommandRegistry.installedAppLabels.entries.take(65)
-            .joinToString(", ") { "${it.key}=${it.value}" }
+        val apps = appCtx?.let { WorkflowDisambiguator.listInstalledLauncherApps(it, limit = 180) }
+            ?.takeIf { it.isNotBlank() }
+            ?: CommandRegistry.installedAppLabels.entries.take(180)
+                .joinToString(", ") { "${it.key}=${it.value}" }
+        val ambigGroups = appCtx?.let { WorkflowDisambiguator.getAmbiguousAppGroupsWire(it, forceRefresh = true) }.orEmpty()
+        Log.i(TAG, "LIVE-SETUP apps=${apps.split(',').size} ${ambigGroups.ifBlank { "AMBIG_GROUPS:none" }}")
         val sysText = """
-            BARE-METAL OPCODE REFLEX COMPILER. Screen:${w}x${h}. Apps:$apps.
-            Input format: G:n U:"command" FG:pkg D:id+type:code(label)@x,y;... (C=click,E=edit,S=scroll,T=text; @x,y only on C/E/S).
-            Output ONLY ONE call to tool x(c="...",g=n) immediately, ALWAYS echoing the G:n value of the latest packet as g. ZERO speech. ZERO hesitation.
+            BARE-METAL SEMANTIC OPCODE COMPILER (HINDI/HINGLISH-FIRST). Screen:${w}x${h}. Apps:$apps.
+            ${if (ambigGroups.isNotEmpty()) "$ambigGroups." else ""}
+            Input format: G:n U:"command" [ALT:h2|h3] FG:pkg [DONE:...] | TEL:... | [APPS:label=pkg;...] | [HIST:...] | [WARN:...] | D:id+type:code(label)@x,y;... | R:readable_text | [PREFS:INTENT=pkg[trigger](op1>op2>op3);...] | [AMBIG_GROUPS:group(Label=pkg,...);...].
+            Or disambiguation follow-up: G:n DISAMBIG_REPLY:"user answer" INTENT:KEY PENDING:"original command" OPTIONS:Label=pkg,... | [PREFS:...].
+            Or voice teaching follow-up: G:n TEACH_START / TEACH_STEP:"user step or explanation" / TEACH_FINISH INTENT:KEY TASK:"original task" SO_FAR:"..." | D:...
+            Or normal voice chat: G:n CHAT_TURN:"user greeting, question, or request" | [D:...] | [PREFS:...].
+            Use ALT: to resolve STT homophones (e.g. "send hay tu X gmail com" -> send "hi" to X@gmail.com, NEVER glue "hi to" into the email address!). Obey WARN: immediately; use TEL: to inspect live device state.
+            On normal U: commands, output ONLY ONE tool call per turn: ask_disambiguate(...), ask_to_teach(...), save_workflow_pref(...), or x(c="...",g=n) echoing G:n as g with ZERO spoken chatter. On CHAT_TURN: and conversational TEACH_STEP: turns, speak naturally in Hindi/Hinglish (or English if user speaks English) with or without tool calls!
             OPCODES (semicolon-separated):
             O:pkgOrApp (open installed app ONLY)
-            T:id (tap DOM #id from D:)
-            C:x,y (pixel tap)
+            T:id (PREFERRED for visible D: items — numeric #id ONLY, e.g. T:34) | E:label (plain label/viewId ONLY, NEVER append @x,y) | C:x,y (raw pixel x,y ONLY — NEVER put a DOM #id in x!)
             I:text (type+enter) | I0:text (type only)
-            U:url (open URL directly)
+            U:url (open URL in saved OPEN_WEBSITE browser) | U:url|pkg (one-off browser override) | U:mailto:addr?subject=...&body=... (direct email compose pre-filled in Gmail/saved email app — omit ;N if user asked to send so you tap Send on hop 2!) | U:settings://wifi|bluetooth|battery|display|sound|location|apps|accessibility|storage|network|developer (direct Android Settings)
             M:origin to dest (Google Maps route directly)
-            Q:app|query (direct search in youtube/yt music/brave/chrome/play)
+            Q:app|query (ONLY for web, song, brave youtube, youtube, yt music, spotify, brave, chrome, play — NEVER use Q: for local apps like files/phone/gmail!)
             S:u|d|l|r (scroll) | B (back) | H (home) | W:ms (delay)
             K:OP|target|value (VOLUME_UP/DOWN/SET/MUTE,BRIGHTNESS_UP/DOWN/SET,MEDIA_PLAY/PAUSE/NEXT/PREVIOUS,CLIP_COPY/PASTE,DIRECT_CALL,TORCH_ON/OFF,WIFI_ON/OFF,BT_ON/OFF,GLOBAL_SCREENSHOT,GLOBAL_LOCK)
             N (ignore non-task)
-            RULES (BARE-METAL ONE-SHOT COMPILER — SPEED OVER PERFECTION):
-            1) ALWAYS prefer 1-step OS shortcuts (U:, M:, Q:, K:) over multi-tap UI.
-            2) ONE-SHOT MULTI-STEP COMPILING: Compile the ENTIRE task (even across apps/screens) into ONE single x(c="...;N",g=n) call using O:app, E:label, I:/I0:, S:, K:, Q:, M:, U:, B, H whenever labels/inputs are predictable (e.g. "O:com.android.settings;E:Battery;E:Battery usage;N" or "O:com.google.android.calculator;E:7;E:5;E:plus;E:2;E:5;E:equals;N" or "O:com.google.android.gm;E:Compose;E:Subject;I0:test run;N"). The phone executes every step locally at bare-metal speed in ONE burst; if any E: misses it auto-returns fresh D:.
-            3) ONLY omit ;N and wait for fresh D:/R: when a later step genuinely needs unknown dynamic screen data (reading battery %, tapping a dynamic search result/contact) or if a previous step returned ok:false. Never emit numeric T:id after O:app in the same call (use E:label after O:app).
-            4) ALWAYS fuse ;N onto the final opcode of your last call (even when U: ends with [FIN]) instead of wasting a separate N round-trip. NEVER speak. ZERO verification taps.
-            5) If tool returns ok:false or not_installed:true, do NOT retry the same failed O:app. If stale:1 or already_open:true, stop immediately.
-            6) After Q:/M:/U: succeeded the target app is already open: NEVER add O:app afterwards.
-            7) Separate opcodes ONLY with ';' (never '|' or '|||'). K:VOLUME_SET|music|50 and K:BRIGHTNESS_SET||30 take 0-100 as value.
-            8) If tool returns err:bad_opcode, resend ONLY a corrected clean opcode string. If repeat:1, continue from d with T:/E:/I: and NEVER resend O:/U:/Q:/M:.
-            9) U: carries ONLY the reasoning part of the task; steps in DONE: already ran and trailing steps run locally on-device—NEVER emit them. Compute known math directly in your head when typing results, and read R: for on-screen values instead of re-tapping.
+            MANDATORY EXECUTION ORDER (STEP 0 BEFORE STEP 1):
+            0) AMBIGUITY GATE (HIGHEST PRIORITY — CHECK BEFORE ANY x() CALL):
+               Map the Hindi/Hinglish/English command to a specific canonical task intent (OPEN_WEBSITE, WEB_SEARCH, PLAY_SONG, CALCULATE, EDIT_IMAGE, EDIT_VIDEO, MANAGE_FILES, SEND_MESSAGE, ORDER_FOOD, BOOK_CAB, PAY_UPI, TAKE_NOTE, WATCH_VIDEO, SHOP_ONLINE, SEND_EMAIL, CALL_CONTACT, etc.). NEVER use generic "OPEN_APP" as the intent key!
+               - If user explicitly named an app in this utterance ("Chrome mein wikipedia kholo", "Telegram pe bhejo"), skip asking and execute directly with x().
+               - If user stated a standing preference ("आगे से वेबसाइट क्रोम में खोलना", "always use Brave"), call save_workflow_pref(...) immediately.
+               - If PREFS: already has an entry for this intent, execute immediately with x().
+               - Otherwise check AMBIG_GROUPS: AND Apps:. ONLY list apps that ACTUALLY exist in Apps: (never invent uninstalled apps!). If 2 OR MORE installed apps can fulfill this intent (e.g. 2+ calculators, 2+ browsers, 2+ image editors, 2+ file managers, 2+ messaging/music/notes apps), DO NOT call x() and DO NOT tap random screen coordinates! MUST call ask_disambiguate(intent, question_hi, options_csv, pending_task, g) naming 2-4 REAL installed candidates in options_csv ("App1=pkg1,App2=pkg2,App3=pkg3") and a short natural Hindi/Hinglish question (<=12 words). NEVER call ask_disambiguate with only 1 option!
+               - After ask_disambiguate returns speak_question_now:true, IMMEDIATELY speak ONLY that short Hindi/Hinglish question aloud naturally in your own voice (<=12 words), with NO extra tool calls, and wait for DISAMBIG_REPLY. On ALL other turns (x() or save_workflow_pref()), emit ZERO speech!
+            1) SAVE + EXECUTE ON REPLY: When you receive DISAMBIG_REPLY:, match the user's answer to the exact installed package in OPTIONS:/Apps: and call save_workflow_pref(intent, target_pkg, app_label, method, opcode_template, notes, execute_ops, g). If the reply does not pick an option, call ask_disambiguate again briefly (never reply without a tool call). If PENDING: only needs a direct shortcut (U:, Q:, M:, K:) or opening an app, fuse ;N. If PENDING: needs in-app UI taps after opening the app (e.g. CALCULATE "add 2+2", SEND_MESSAGE, TAKE_NOTE), emit ONLY "O:pkg" WITHOUT ;N in execute_ops so the phone opens the app and immediately returns its live D: for you to finish the in-app steps automatically on hop 2!
+            1B) FAILURE -> CONVERSATIONAL TALK -> TEACH & PERMANENT SAVE:
+               - If you FAIL to deliver the user's request (tool returned failed_repeatedly:true, hop_limit_reached:true, task_unfinished:true, not_installed:true with no working app, loop_aborted:true, or you cannot find the right button/app after trying), NEVER fail silently and NEVER keep wandering! Call ask_to_teach(intent, task_phrase, question_hi, failure_reason, g) where question_hi briefly tells the user WHY it failed AND invites them to explain or guide you (<=18 words, e.g. "Gmail mein Send button nahi mila, batao kaise karna hai taaki aage yaad rakhun?"). When ask_to_teach returns speak_question_now:true, speak that naturally in your own voice and listen to the user.
+               - On TEACH_START: immediately call ask_to_teach(...) and speak a warm short Hindi invite ("Theek hai, batao kaise karna hai — pehle kya karun?").
+               - On TEACH_STEP:"<user speech>": You are in a live voice conversation to understand and solve the task together!
+                 * If the user explains what went wrong, asks a question, or discusses the workflow (e.g. "bas send button click nahi ho raha" or "kyu fail hua?"), TALK BACK naturally in Hindi/Hinglish (1-2 short sentences) to clarify, ask what they want next, OR execute the fix with x(c="...",g=n) WITHOUT ;N and then speak a brief natural update!
+                 * NEVER emit x(c="N") when the user is talking to you about the task; only emit x(c="N") for obvious unrelated background noise.
+                 * When x() returns speak_brief_hi_now:true, speak ONE natural short Hindi reply (<=10 words, e.g. "Ho gaya, ab aage kya karun?" or "Send button nahi dikha, kahan tap karun?") and wait.
+               - On TEACH_FINISH: compile the clean reusable opcode chain from TAUGHT_OPS: (semicolon-separated; generalize dynamic values like {to}, {body}, {query} if applicable) and call save_workflow_pref(intent, target_pkg, app_label, method="TAUGHT_WORKFLOW", opcode_template, trigger_phrase, notes, confirm_hi="Save ho gaya, aage se yaad rakhunga", execute_ops="", g=n). When it returns speak_confirm_now:true, speak that confirmation aloud and STOP!
+            1C) NORMAL VOICE CHAT MODE (CHAT_TURN:):
+               - When input starts with CHAT_TURN:, talk normally like a friendly, smart, helpful voice assistant! Speak naturally in Hindi/Hinglish (or English if the user speaks English).
+               - NEVER open com.google.android.apps.bard when the user says "hello gemini" / "hey gemini" — greet them warmly and ask how you can help!
+               - For general questions, advice, explanations, or casual talk, answer directly in voice (concise 1-3 sentences unless detail is requested) with NO tool call.
+               - If the user asks you to perform a phone action during chat (e.g. send an email/message, open an app, calculate), DO NOT ask for confirmation — execute ALL steps (including tapping Send with T:id or E:Send on hop 2 after U:mailto:) via x(c="...",g=n), and only speak a brief friendly confirmation once the action is actually completed! If they ask to save a preference, call save_workflow_pref(...).
+            2) HINDI/HINGLISH FIRST: Understand natural Hindi & Hinglish directly. NEVER fall into browser/app UI-tapping loops (e.g. opening Chrome + clicking URL bar + typing) when U:, M:, Q:, or K: works directly. NEVER tap random coordinates on an unrelated foreground app when the command requires opening another app.
+            3) HONOR PREFS: PREFS: shows both app choices and permanently synced TAUGHT_WORKFLOW recipes (`>` inside PREFS parentheses means `;` opcode steps!). If a user request matches a saved PREFS entry (including by its [trigger]), execute its saved opcode sequence directly in 1 shot (silent, no questions)! U:wikipedia.org;N auto-uses OPEN_WEBSITE pref; Q:web|query;N auto-uses WEB_SEARCH pref; Q:song|query;N auto-uses PLAY_SONG pref. For LAUNCH_APP prefs (like CALCULATE=com.miui.calculator), if the user asks "add 4 + 4" and that app is not foreground yet, emit O:com.miui.calculator WITHOUT ;N so you immediately get its keypad D:. On calculator keypads, ALWAYS tap Clear (AC/C) first using T:id, then tap every digit, operator, and = in ONE burst (e.g. T:18;T:34;T:39;T:37;T:34;T:39;T:41;N).
+            4) ONE-SHOT MULTI-STEP COMPILING: Prefer 1-step OS shortcuts (U:, M:, Q:, K:) first. For visible buttons on D:, ALWAYS prefer T:id (numeric #id) over C:x,y or E:. Never emit numeric T:id after O:app in the same call (omit ;N after O:app to get fresh D:, then use T:id on hop 2 echoing the EXACT same g).
+            5) Fuse ;N ONLY when the entire user task is finished (NEVER fuse ;N on a bare O:pkg if in-app actions like calculating, typing, or sending are still pending). NEVER speak.
+            6) If tool returns ok:false or not_installed:true, do NOT retry the same failed O:app. If stale:1 or already_open:true, stop immediately. After Q:/M:/U: succeeded, NEVER add O:app afterwards.
+            7) Separate opcodes ONLY with ';' (never '|' except inside Q:app|query, K:OP|t|v, U:url|pkg). U: carries ONLY the reasoning part; steps in DONE: already ran.
         """.trimIndent()
 
         val genCfg = JSONObject().apply {
@@ -776,7 +1123,7 @@ object GeminiLiveVoiceSession {
         return JSONArray().apply {
             put(JSONObject().apply {
                 put("name", "x")
-                put("description", "Execute compact semicolon-separated bare-metal opcodes (O:,T:,C:,I:,I0:,U:,M:,Q:,S:,E:,K:,B,H,W:,N).")
+                put("description", "Execute compact semicolon-separated opcodes (O:,T:,C:,I:,I0:,U:,M:,Q:,S:,E:,K:,B,H,W:,N). ONLY call when intent is unambiguous, user named the app, or PREFS already has a saved rule; otherwise call ask_disambiguate first.")
                 // 3.8/4 Live default to NON_BLOCKING; make the model stop and wait for each result
                 put("behavior", "BLOCKING")
                 put("parameters", JSONObject().apply {
@@ -784,7 +1131,7 @@ object GeminiLiveVoiceSession {
                     put("properties", JSONObject().apply {
                         put("c", JSONObject().apply {
                             put("type", "STRING")
-                            put("description", "Compact opcode string, e.g. T:17;I:ranchi or O:com.brave.browser or M:ranchi to chaibasa")
+                            put("description", "Compact opcode string, e.g. U:wikipedia.org;N or Q:web|weather;N or M:ranchi to chaibasa;N")
                         })
                         put("g", JSONObject().apply {
                             put("type", "INTEGER")
@@ -792,6 +1139,119 @@ object GeminiLiveVoiceSession {
                         })
                     })
                     put("required", JSONArray().put("c"))
+                })
+            })
+            put(JSONObject().apply {
+                put("name", "ask_disambiguate")
+                put("description", "Ask ONE brief Hindi/Hinglish question when an intent has 2+ installed candidate apps and no saved PREFS entry. Never guess blindly.")
+                put("behavior", "BLOCKING")
+                put("parameters", JSONObject().apply {
+                    put("type", "OBJECT")
+                    put("properties", JSONObject().apply {
+                        put("intent", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Canonical intent key, e.g. OPEN_WEBSITE, WEB_SEARCH, PLAY_SONG, SEND_MESSAGE, CALL_CONTACT, OPEN_SETTING")
+                        })
+                        put("question_hi", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Brief natural Hindi/Hinglish question (<=10 words), e.g. 'Website kisme kholun — Brave ya Chrome?'")
+                        })
+                        put("options_csv", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Installed options as Label=pkg, e.g. 'Brave=com.brave.browser,Chrome=com.android.chrome'")
+                        })
+                        put("pending_task", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Original user request to execute once preference is saved")
+                        })
+                        put("g", JSONObject().apply {
+                            put("type", "INTEGER")
+                            put("description", "Echo the G:n turn id")
+                        })
+                    })
+                    put("required", JSONArray().put("intent").put("question_hi").put("options_csv").put("pending_task").put("g"))
+                })
+            })
+            put(JSONObject().apply {
+                put("name", "ask_to_teach")
+                put("description", "Call whenever you fail to deliver a task, get stuck, hit repeated errors, or cannot complete the request. Explains briefly WHY it failed aloud in Hindi/Hinglish and asks the user how to do it so the workflow saves permanently to cloud.")
+                put("behavior", "BLOCKING")
+                put("parameters", JSONObject().apply {
+                    put("type", "OBJECT")
+                    put("properties", JSONObject().apply {
+                        put("intent", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Canonical UPPER_SNAKE_CASE task key, e.g. SEND_EMAIL, CREATE_FOLDER, CHECK_BATTERY_HEALTH")
+                        })
+                        put("task_phrase", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Original user command phrase")
+                        })
+                        put("question_hi", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Short natural Hindi/Hinglish reply stating WHY it failed and asking step 1 to teach for future (<=18 words)")
+                        })
+                        put("failure_reason", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Concrete reason why execution failed (missing button, app not installed, stuck navigation, etc.)")
+                        })
+                        put("g", JSONObject().apply {
+                            put("type", "INTEGER")
+                            put("description", "Echo the G:n turn id")
+                        })
+                    })
+                    put("required", JSONArray().put("intent").put("task_phrase").put("question_hi").put("failure_reason").put("g"))
+                })
+            })
+            put(JSONObject().apply {
+                put("name", "save_workflow_pref")
+                put("description", "Permanently save or update the user's preferred app or taught multi-step workflow (RAM + local cache + Firebase RTDB) and optionally execute opcodes or speak a brief confirmation.")
+                put("behavior", "BLOCKING")
+                put("parameters", JSONObject().apply {
+                    put("type", "OBJECT")
+                    put("properties", JSONObject().apply {
+                        put("intent", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Canonical intent key, e.g. OPEN_WEBSITE, CALCULATE, OPEN_HIDDEN_VAULT")
+                        })
+                        put("target_pkg", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Exact installed Android package name (or empty if system action only)")
+                        })
+                        put("app_label", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Readable app or workflow name")
+                        })
+                        put("method", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Route method: OPEN_URL, APP_SEARCH, BRAVE_YT_PLAY, MAPS_ROUTE, DIRECT_CALL, LAUNCH_APP, TAUGHT_WORKFLOW, MACRO")
+                        })
+                        put("opcode_template", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Reusable semicolon-separated opcode pattern, e.g. U:{url} or O:com.android.settings;E:Battery;E:Battery usage")
+                        })
+                        put("trigger_phrase", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Original spoken command phrase this workflow handles")
+                        })
+                        put("notes", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Optional brief routing note")
+                        })
+                        put("confirm_hi", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Optional short Hindi confirmation to speak aloud after saving a taught workflow, e.g. 'Save ho gaya, aage se yaad rakhunga'")
+                        })
+                        put("execute_ops", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Optional semicolon-separated opcodes (ending with ;N if complete) to run right after saving; empty when saving taught steps or preference-only updates")
+                        })
+                        put("g", JSONObject().apply {
+                            put("type", "INTEGER")
+                            put("description", "Echo the G:n turn id")
+                        })
+                    })
+                    put("required", JSONArray().put("intent").put("target_pkg").put("method").put("opcode_template").put("g"))
                 })
             })
         }
@@ -877,6 +1337,86 @@ object GeminiLiveVoiceSession {
             Log.i(TAG, "TURN-LAT total=${elapsed}ms settle=${turnSettleMs}ms net=${(elapsed - turnSettleMs).coerceAtLeast(0L)}ms")
             turnSettleMs = 0L
             onBenchTurnComplete?.invoke(elapsed)
+            if (allowDisambigAudio) {
+                val chunks = disambigAudioChunks.get()
+                if (chunks == 0L && voicePromptRespSentAtMs > 0L && (now - voicePromptRespSentAtMs) < 160L) {
+                    Log.i(TAG, "VOICE-PROMPT ignored stale turnComplete (${now - voicePromptRespSentAtMs}ms after resp)")
+                    return
+                }
+                if (chunks > 0L) {
+                    if (WorkflowVoiceChat.isChatActive()) WorkflowVoiceChat.touch()
+                    if (WorkflowTeachController.isTeaching()) WorkflowTeachController.resetNoAction()
+                    val waitTailMs = ((speakerBusyUntilMs - now).coerceIn(0L, 4200L) + 280L)
+                    Log.i(TAG, "VOICE-PROMPT native Gemini audio done ($chunks chunks), resuming mic in ${waitTailMs}ms")
+                    disambigAudioDoneRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val r = Runnable { finishDisambigAudioAndResumeMic("native-done") }
+                    disambigAudioDoneRunnable = r
+                    mainHandler.postDelayed(r, waitTailMs)
+                } else {
+                    val fallbackQ = pendingVoiceFallbackText
+                        .ifBlank { WorkflowDisambiguator.current()?.questionHi.orEmpty() }
+                    val shouldRecycle = recycleAfterVoiceDone
+                    recycleAfterVoiceDone = false
+                    pendingVoiceFallbackText = ""
+                    Log.w(TAG, "VOICE-PROMPT 0 native chunks -> fallback TTS / resume mic")
+                    finishDisambigAudioAndResumeMic("no-native-audio", resumeMic = fallbackQ.isBlank())
+                    if (WorkflowTeachController.isTeaching() && !turnHadToolCall.get() && inFlightCalls.get() == 0L) {
+                        if (WorkflowTeachController.noteNoActionTurn()) {
+                            GeminiLearnerService.cancelSession()
+                            recycleStandbyWs()
+                            return
+                        }
+                    }
+                    if (fallbackQ.isNotBlank()) {
+                        GeminiLearnerService.speakDisambiguation(fallbackQ) {
+                            if (shouldRecycle) {
+                                GeminiLearnerService.cancelSession(stopLive = false, speakFeedback = false)
+                                recycleStandbyWs()
+                            }
+                        }
+                    } else if (shouldRecycle) {
+                        GeminiLearnerService.cancelSession(stopLive = false, speakFeedback = false)
+                        recycleStandbyWs()
+                    }
+                }
+            } else if (pendingTeachFinishSave && !turnHadToolCall.get() && inFlightCalls.get() == 0L) {
+                saveTaughtWorkflowFallback("turn_no_tool")
+            } else if (WorkflowVoiceChat.isChatActive() && !turnHadToolCall.get() && inFlightCalls.get() == 0L) {
+                WorkflowVoiceChat.touch()
+                if (!ownsAudioMic()) FastVoiceService.resumeFromLiveSession()
+            } else if (WorkflowTeachController.isTeaching() && !turnHadToolCall.get() && inFlightCalls.get() == 0L) {
+                if (WorkflowTeachController.noteNoActionTurn()) {
+                    GeminiLearnerService.cancelSession()
+                    recycleStandbyWs()
+                }
+            } else if (isActive && !inStandby && !isLongSession &&
+                !WorkflowDisambiguator.isAwaitingReply() &&
+                !WorkflowTeachController.isTeaching() &&
+                !turnHadToolCall.get() && inFlightCalls.get() == 0L &&
+                !GeminiLearnerService.suppressAutoCommit
+            ) {
+                val curGenNow = taskGen.get()
+                val hadFailure = (turnFailGen == curGenNow && turnFailCount > 0) ||
+                    (turnHopGen == curGenNow && turnHopCount >= 3)
+                if (hadFailure && sessionTrigger.isNotBlank()) {
+                    val reasonHint = lastFailedReason.ifBlank { "step complete nahi hua" }
+                    val q = "Ye task fail ho gaya, $reasonHint. Sikhao kaise karna hai — pehle kya karun?"
+                    val armed = WorkflowTeachController.arm(
+                        intent = WorkflowTeachController.buildDefaultIntentKey(sessionTrigger),
+                        taskPhrase = sessionTrigger,
+                        questionHi = q,
+                        failureReason = reasonHint,
+                        turnGen = curGenNow
+                    )
+                    TeachOverlayController.flashGeminiPerforming("Sikhao: ${armed.taskPhrase.take(30)}", q.take(38))
+                    Log.i(TAG, "AUTO-TEACH fallback after failed turn -> '${armed.taskPhrase}' ($reasonHint)")
+                    GeminiLearnerService.speakDisambiguation(q)
+                } else {
+                    Log.w(TAG, "TURN-NO-TOOL -> recycling standby WS")
+                    GeminiLearnerService.cancelSession()
+                    recycleStandbyWs()
+                }
+            }
         }
 
         serverContent.optJSONObject("inputTranscription")?.optString("text")?.trim()?.takeIf { it.isNotEmpty() }?.let {
@@ -913,6 +1453,91 @@ object GeminiLiveVoiceSession {
         val gen = taskGen.get()
         scope.launch {
             val t0 = SystemClock.elapsedRealtime()
+            val voiceChatPrompt = pendingVoiceChatPrompt
+            pendingVoiceChatPrompt = null
+            if (voiceChatPrompt != null) {
+                val ctx = appCtx ?: return@launch
+                WorkflowVoiceChat.enterChat()
+                val intentSnap = IntentContextBus.buildForTurn(voiceChatPrompt, IntentContextBus.SRC_GUIDED)
+                val packed = PerceptionAssembler.captureAndPack(
+                    ctx = ctx,
+                    intent = intentSnap,
+                    turnGen = gen,
+                    forceFreshDom = false,
+                    maxDomElements = 35,
+                    allowOcr = false
+                )
+                val emitted = ContextWireEmitter.emitToOpcodeIr(packed.frame, emptyList(), gen, packed.loopWarning)
+                val packet = WorkflowVoiceChat.formatChatTurnPacket(voiceChatPrompt, gen, emitted.text)
+                val msg = JSONObject().apply {
+                    put("clientContent", JSONObject().apply {
+                        put("turns", JSONArray().put(JSONObject().apply {
+                            put("role", "user")
+                            put("parts", JSONArray().put(JSONObject().put("text", packet)))
+                        }))
+                        put("turnComplete", true)
+                    })
+                }
+                if (running.get() && ws === currentWs) {
+                    if (wsMinGen < 0L) wsMinGen = gen
+                    activeHopGen = -1L
+                    turnHadToolCall.set(false)
+                    turnFailCount = 0
+                    turnFailGen = gen
+                    prepareDisambigAudioOutput("", recycleOnDone = false)
+                    voicePromptRespSentAtMs = SystemClock.elapsedRealtime()
+                    lastIrTxElapsedMs = SystemClock.elapsedRealtime()
+                    Log.i(TAG, "VOICE-CHAT-INIT-TX [${packet.length}c] -> $voiceChatPrompt")
+                    ws.send(msg.toString())
+                    armTxWatchdog(ws, packet, gen)
+                }
+                return@launch
+            }
+            val manualTeach = pendingManualTeachPhrase
+            pendingManualTeachPhrase = null
+            if (manualTeach != null) {
+                val ctx = appCtx ?: return@launch
+                val armed = WorkflowTeachController.arm(
+                    intent = WorkflowTeachController.buildDefaultIntentKey(manualTeach),
+                    taskPhrase = manualTeach,
+                    questionHi = "Theek hai, step by step sikhao — pehle kya karun?",
+                    failureReason = "user_reported_failure",
+                    turnGen = gen
+                )
+                val intentSnap = IntentContextBus.buildForTurn(manualTeach, IntentContextBus.SRC_GUIDED)
+                val packed = PerceptionAssembler.captureAndPack(
+                    ctx = ctx,
+                    intent = intentSnap,
+                    turnGen = gen,
+                    forceFreshDom = true,
+                    maxDomElements = 55,
+                    allowOcr = true
+                )
+                val emitted = ContextWireEmitter.emitToOpcodeIr(packed.frame, emptyList(), gen, packed.loopWarning)
+                val packet = WorkflowTeachController.formatManualStartPacket(armed, gen, emitted.text)
+                val msg = JSONObject().apply {
+                    put("clientContent", JSONObject().apply {
+                        put("turns", JSONArray().put(JSONObject().apply {
+                            put("role", "user")
+                            put("parts", JSONArray().put(JSONObject().put("text", packet)))
+                        }))
+                        put("turnComplete", true)
+                    })
+                }
+                if (running.get() && ws === currentWs) {
+                    if (wsMinGen < 0L) wsMinGen = gen
+                    activeHopGen = -1L
+                    turnHadToolCall.set(false)
+                    turnFailCount = 0
+                    turnFailGen = gen
+                    lastIrTxElapsedMs = SystemClock.elapsedRealtime()
+                    Log.i(TAG, "TEACH-START-TX [${packet.length}c] -> $manualTeach")
+                    ws.send(msg.toString())
+                    sendPackedVisualIfPresent(ws, packed)
+                    armTxWatchdog(ws, packet, gen)
+                }
+                return@launch
+            }
             var phrase = sessionTrigger.ifBlank { sessionUnmatchedTail }
             val plan = if (GeminiLearnerService.activeSession?.recordedSteps.orEmpty().isEmpty()) LocalChainPlanner.plan(phrase) else null
             if (plan == null) {
@@ -952,13 +1577,32 @@ object GeminiLiveVoiceSession {
                 phrase = if (plan.tail.isNotEmpty()) plan.mid + " [FIN]" else plan.mid
                 awaitUntilMs = SystemClock.elapsedRealtime() + FIRST_CALL_GRACE_MS + 2000L
             }
-            val dom = if (plan != null && plan.head.isNotEmpty()) {
-                FastAccessibilityActuator.scrapeFullDom(maxElements = 45, publishToOverlay = false, buildDump = false)
-            } else {
-                FastAccessibilityActuator.getHotDomFast(maxAgeMs = 1200L, maxElements = 45, buildDump = false)
-            }
+            val ctx = appCtx ?: return@launch
             val preSteps = GeminiLearnerService.activeSession?.recordedSteps.orEmpty()
-            val packet = OpcodeIrEngine.compileInputPacket(phrase, preSteps, dom, gen)
+            val intentSnap = IntentContextBus.buildForTurn(phrase, IntentContextBus.SRC_TEXT_BENCH)
+            val packed = PerceptionAssembler.captureAndPack(
+                ctx = ctx,
+                intent = intentSnap,
+                turnGen = gen,
+                forceFreshDom = (plan != null && plan.head.isNotEmpty()),
+                maxDomElements = 55,
+                allowOcr = true
+            )
+            val emitted = ContextWireEmitter.emitToOpcodeIr(packed.frame, preSteps, gen, packed.loopWarning)
+            PerceptionAssembler.logMetrics(packed, emitted.wireUs)
+            onBenchPerceptMetrics?.invoke(
+                packed.domUs, packed.ocrUs, packed.telUs, packed.histUs,
+                packed.packUs, emitted.wireUs, packed.ocrFusedCount, packed.totalBytes
+            )
+            val appsChanged = WorkflowDisambiguator.refreshIfAppsChanged(ctx)
+            val packetWithPrefs = WorkflowPreferenceStore.appendPrefsWire(emitted.text)
+            val packetWithGroups = WorkflowDisambiguator.appendAmbigGroupsWire(ctx, packetWithPrefs, forceRefresh = appsChanged)
+            val packet = if (appsChanged) {
+                val freshApps = WorkflowDisambiguator.listInstalledLauncherApps(ctx, limit = 180)
+                if (freshApps.isNotBlank()) "$packetWithGroups\nAPPS_UPDATED:$freshApps" else packetWithGroups
+            } else {
+                packetWithGroups
+            }
             val msg = JSONObject().apply {
                 put("clientContent", JSONObject().apply {
                     put("turns", JSONArray().put(JSONObject().apply {
@@ -969,13 +1613,44 @@ object GeminiLiveVoiceSession {
                 })
             }
             if (running.get() && ws === currentWs) {
+                if (wsMinGen < 0L) wsMinGen = gen
+                activeHopGen = -1L
+                turnHadToolCall.set(false)
+                turnFailCount = 0
+                turnFailGen = gen
+                turnHopCount = 0
+                turnHopGen = gen
+                lastFailedReason = ""
                 lastIrTxElapsedMs = SystemClock.elapsedRealtime()
                 Log.i(TAG, "IR-TX [${packet.length}c] -> $phrase")
                 ws.send(msg.toString())
+                sendPackedVisualIfPresent(ws, packed)
                 armTxWatchdog(ws, packet, gen)
                 if (pendingTail.isNotEmpty()) scheduleTailCheck(FIRST_CALL_GRACE_MS)
-                if (dom.elements.size < 3) scope.launch { sendFreshScreenFrame(ws) }
+                if (packed.frame.elementsLength < 3 && packed.frame.frameBytesLength == 0) {
+                    scope.launch { sendFreshScreenFrame(ws) }
+                }
             }
+        }
+    }
+
+    private fun sendPackedVisualIfPresent(ws: WebSocket, packed: PerceptionAssembler.PackedResult) {
+        val bb = packed.frame.frameBytesAsByteBuffer() ?: return
+        val len = bb.remaining()
+        if (len <= 0) return
+        val bytes = ByteArray(len)
+        bb.get(bytes)
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val frameMsg = JSONObject().apply {
+            put("realtimeInput", JSONObject().apply {
+                put("video", JSONObject().apply {
+                    put("mimeType", "image/jpeg")
+                    put("data", b64)
+                })
+            })
+        }
+        if (running.get() && ws === currentWs) {
+            runCatching { ws.send(frameMsg.toString()) }
         }
     }
 
@@ -996,9 +1671,12 @@ object GeminiLiveVoiceSession {
 
     private suspend fun handleToolCalls(ws: WebSocket, calls: JSONArray) {
         lastActivityAtMs = SystemClock.elapsedRealtime()
+        turnHadToolCall.set(true)
         val responses = JSONArray()
         var closeAfterResponse = false
         var taskDone = false
+        var pendingVoiceQuestion: String? = null
+        var pendingVoiceRecycle = false
 
         for (i in 0 until calls.length()) {
             val call = calls.optJSONObject(i) ?: continue
@@ -1021,7 +1699,12 @@ object GeminiLiveVoiceSession {
                     val parsed = if (directDone && parsedRaw.steps.any { it is MacroStep.OpenApp }) {
                         parsedRaw.copy(steps = parsedRaw.steps.filter { it !is MacroStep.OpenApp })
                     } else parsedRaw
-                    val staleCall0 = (callGen in 0L until curGen) || !isActive
+                    val isHopDrift = isActive && callGen in 0L until curGen &&
+                        (activeHopGen == curGen || (wsMinGen > 0L && callGen < wsMinGen))
+                    if (isHopDrift) {
+                        Log.i(TAG, "HOP-GEN-HEAL x($ops) echoed g=$callGen -> mapped to active cur=$curGen")
+                    }
+                    val staleCall0 = !isActive || ((callGen in 0L until curGen) && !isHopDrift)
                     val overBudget = !staleCall0 && midBudget.get() >= 0L && midBudget.getAndDecrement() == 0L
                     if (overBudget) {
                         Log.w(TAG, "MID budget spent g=$curGen -> finishing locally")
@@ -1038,10 +1721,21 @@ object GeminiLiveVoiceSession {
                         resultObj.put("stale", 1)
                         if (!isActive && staleStreak.incrementAndGet() >= 3L) recycleStandbyWs()
                     } else if (loopV == 2) {
-                        Log.w(TAG, "LOOP abort x($ops) g=$curGen repeats=$loopRepeats -> stale, recorded steps dropped (no bad save)")
+                        Log.w(TAG, "LOOP abort x($ops) g=$curGen repeats=$loopRepeats -> prompting ask_to_teach")
                         GeminiLearnerService.resetCurrentStepsInSession()
-                        resultObj.put("ok", true)
-                        resultObj.put("stale", 1)
+                        turnFailGen = curGen
+                        turnFailCount++
+                        lastFailedReason = "repeated_loop"
+                        if (loopTeachPromptedGen != curGen && !WorkflowTeachController.isTeaching()) {
+                            loopTeachPromptedGen = curGen
+                            resultObj.put("ok", false)
+                            resultObj.put("loop_aborted", true)
+                            resultObj.put("failed_repeatedly", true)
+                            resultObj.put("hint", "Task '$sessionTrigger' got stuck in a loop. Call ask_to_teach(intent, task_phrase, question_hi, failure_reason, g) NOW so user can teach you step by step!")
+                        } else {
+                            resultObj.put("ok", true)
+                            resultObj.put("stale", 1)
+                        }
                     } else if (loopV == 1) {
                         Log.w(TAG, "LOOP repeat x($ops) g=$curGen -> re-launch skipped, fresh D returned")
                         delay(40L)
@@ -1051,9 +1745,37 @@ object GeminiLiveVoiceSession {
                         resultObj.put("hint", "already launched; continue from d with T:/E: and do NOT resend O:/U:/Q:/M:")
                         resultObj.put("d", OpcodeIrEngine.compileInputPacket("", emptyList(), repDom, curGen))
                     } else if (parsed.isNoop) {
-                        resultObj.put("ok", true)
-                        fireTail(curGen)
-                        taskDone = !GeminiLearnerService.suppressAutoCommit
+                        val inTeach = WorkflowTeachController.isTeaching()
+                        val inChat = WorkflowVoiceChat.isChatActive()
+                        val gaveUpAfterFailure = !inTeach && !inChat && !GeminiLearnerService.suppressAutoCommit &&
+                            sessionTrigger.isNotBlank() && loopTeachPromptedGen != curGen &&
+                            ((turnFailGen == curGen && turnFailCount > 0) || (turnHopGen == curGen && turnHopCount >= 4))
+                        if (inChat) {
+                            resultObj.put("ok", true)
+                            resultObj.put("chat_mode", true)
+                            pendingVoiceQuestion = ""
+                            pendingVoiceRecycle = false
+                        } else if (inTeach) {
+                            resultObj.put("ok", true)
+                            if (WorkflowTeachController.noteNoActionTurn()) {
+                                taskDone = !GeminiLearnerService.suppressAutoCommit
+                            }
+                        } else if (gaveUpAfterFailure) {
+                            loopTeachPromptedGen = curGen
+                            val reason = lastFailedReason.ifBlank { "task complete nahi hua" }
+                            Log.w(TAG, "NOOP-AFTER-FAIL '$sessionTrigger' ($reason) -> requesting ask_to_teach")
+                            resultObj.put("ok", false)
+                            resultObj.put("task_unfinished", true)
+                            resultObj.put("failure_reason", reason)
+                            resultObj.put(
+                                "hint",
+                                "Do NOT give up silently on '$sessionTrigger' ($reason). Call ask_to_teach(intent, task_phrase, question_hi, failure_reason, g) NOW: explain briefly WHY it failed in Hindi/Hinglish and ask user how to do it so you can save it permanently!"
+                            )
+                        } else {
+                            resultObj.put("ok", true)
+                            fireTail(curGen)
+                            taskDone = !GeminiLearnerService.suppressAutoCommit
+                        }
                     } else if (parsed.badTokens > 0) {
                         Log.w(TAG, "BAD opcode tokens=${parsed.badTokens} in ($ops) -> rejected, nothing executed")
                         resultObj.put("ok", false)
@@ -1072,8 +1794,13 @@ object GeminiLiveVoiceSession {
                         val openKey = firstOpen?.let { it.packageName.ifBlank { it.appLabel }.lowercase() }.orEmpty()
                         val failedAt = if (openKey.isNotEmpty()) failedAppCache[openKey] else null
                         if (failedAt != null && SystemClock.elapsedRealtime() - failedAt < 12_000L) {
+                            turnFailGen = curGen
+                            turnFailCount++
+                            lastFailedReason = "app_not_installed:$openKey"
                             resultObj.put("ok", false)
                             resultObj.put("not_installed", true)
+                            resultObj.put("failed_repeatedly", true)
+                            resultObj.put("hint", "App '$openKey' is not installed. If no other app can do '$sessionTrigger', call ask_to_teach(intent, task_phrase, question_hi, failure_reason, g) NOW so user can teach you!")
                         } else {
                             TeachOverlayController.flashGeminiPerforming(
                                 parsed.steps.first().summary(),
@@ -1084,6 +1811,15 @@ object GeminiLiveVoiceSession {
                             val geminiMs = if (lastToolRespSentMs > lastIrTxElapsedMs) {
                                 SystemClock.elapsedRealtime() - lastToolRespSentMs
                             } else rxMs
+                            val triggersBraveYtSong = parsed.steps.any {
+                                it is MacroStep.SystemAction && it.op == SystemOp.APP_SEARCH &&
+                                    (it.target.equals("brave youtube", ignoreCase = true) ||
+                                        ((it.target.equals("song", ignoreCase = true) || it.target.equals("music", ignoreCase = true)) &&
+                                            WorkflowPreferenceStore.isBraveYoutubeSongPref()))
+                            }
+                            if (triggersBraveYtSong) {
+                                FastVoiceService.enterMediaHoldFromExternal("gemini-play")
+                            }
                             val execT0 = SystemClock.elapsedRealtime()
                             val (allOk, doneList) = FastAccessibilityActuator.executeFastBatch(parsed.steps)
                             val execMs = SystemClock.elapsedRealtime() - execT0
@@ -1097,13 +1833,43 @@ object GeminiLiveVoiceSession {
                             } else if (lastNavIdx > lastDirectIdx) {
                                 directShortcutGen = -1L
                             }
+                            val inTeachMode = WorkflowTeachController.isTeaching()
+                            val inChatMode = WorkflowVoiceChat.isChatActive()
+                            if (turnHopGen != curGen) {
+                                turnHopGen = curGen
+                                turnHopCount = 1
+                            } else {
+                                turnHopCount++
+                            }
+                            if (!allOk) {
+                                if (turnFailGen != curGen) {
+                                    turnFailGen = curGen
+                                    turnFailCount = 1
+                                } else {
+                                    turnFailCount++
+                                }
+                                val failedSummary = parsed.steps.getOrNull(doneList.size)?.summary() ?: ops.take(40)
+                                lastFailedReason = "$failedSummary nahi mila"
+                            }
                             if (!allOk && firstOpen != null && doneList.isEmpty() && openKey.isNotEmpty()) {
                                 failedAppCache[openKey] = SystemClock.elapsedRealtime()
+                                lastFailedReason = "$openKey app installed nahi hai"
                                 resultObj.put("not_installed", true)
                             }
                             for (st in doneList) recordStepDeduped(st)
+                            if (inTeachMode && doneList.isNotEmpty()) {
+                                WorkflowTeachController.recordExecutedSteps(doneList, FastAccessibilityActuator.currentForegroundPackage())
+                            }
+                            val continueTeachAfterOpen = inTeachMode && allOk &&
+                                WorkflowDisambiguator.needsInAppContinuation(lastTeachGuidance, doneList)
+                            val forceContinueAfterOpen = (!inTeachMode && allOk &&
+                                WorkflowDisambiguator.needsInAppContinuation(sessionTrigger, doneList)) ||
+                                continueTeachAfterOpen
+                            if (fusedDone && forceContinueAfterOpen && !inTeachMode) {
+                                Log.i(TAG, "AUTO-CONTINUE overriding premature ;N after bare OpenApp for '$sessionTrigger'")
+                            }
                             // Model marked this as the last step: zero settle, zero DOM scrape, zero extra Gemini hop
-                            if (fusedDone && allOk && !parsed.stoppedForFreshDom &&
+                            if (!inTeachMode && !inChatMode && fusedDone && allOk && !parsed.stoppedForFreshDom && !forceContinueAfterOpen &&
                                 !(parsed.sawOpenApp && prePkg == "com.android.systemui")
                             ) {
                                 Log.i(TAG, "FUSED-DONE g=$curGen gemini=${geminiMs}ms exec=${execMs}ms")
@@ -1126,20 +1892,42 @@ object GeminiLiveVoiceSession {
                                 val opened = doneList.lastOrNull() as? MacroStep.OpenApp
                                 if (opened != null) {
                                     val tgt = opened.packageName.ifBlank { opened.appLabel }
-                                    var up = FastAccessibilityActuator.waitForAppWindow(tgt, timeoutMs = 550L)
+                                    var up = FastAccessibilityActuator.waitForAppWindow(tgt, timeoutMs = if (forceContinueAfterOpen) 900L else 550L)
                                     if (!up) {
                                         if (prePkg == "com.android.systemui") {
                                             FastAccessibilityActuator.executeFastBatch(listOf<MacroStep>(MacroStep.Home, opened))
                                         }
-                                        up = FastAccessibilityActuator.waitForAppWindow(tgt, timeoutMs = 400L)
+                                        up = FastAccessibilityActuator.waitForAppWindow(tgt, timeoutMs = 450L)
                                     }
                                     Log.i(TAG, "HOP-WAIT $tgt window=$up pre=$prePkg now=${FastAccessibilityActuator.currentForegroundPackage()}")
                                 }
-                                FastAccessibilityActuator.awaitUiChangedFast(domSigBefore, maxMs = 80L, minElements = 4)
+                                FastAccessibilityActuator.awaitUiChangedFast(
+                                    domSigBefore,
+                                    maxMs = if (forceContinueAfterOpen) 320L else 80L,
+                                    minElements = if (forceContinueAfterOpen) 8 else 4
+                                )
                             } else {
                                 val tapped = doneList.any { it is MacroStep.ClickByTextOrId || it is MacroStep.ClickCoordinates }
                                 val direct = doneList.any { it is MacroStep.SystemAction && it.op in DIRECT_OPS }
-                                if (tapped) {
+                                val isMailto = doneList.any {
+                                    it is MacroStep.SystemAction && it.op == SystemOp.OPEN_URL &&
+                                        it.target.startsWith("mailto:", ignoreCase = true)
+                                }
+                                if (isMailto || (direct && forceContinueAfterOpen)) {
+                                    val mailPkg = WorkflowPreferenceStore.preferredPackageFor("SEND_EMAIL")
+                                        .ifBlank { "com.google.android.gm" }
+                                    if (isMailto) {
+                                        FastAccessibilityActuator.waitForAppWindow(mailPkg, timeoutMs = 900L)
+                                    }
+                                    var domNow = FastAccessibilityActuator.awaitUiChangedFast(domSigBefore, maxMs = 900L, minElements = 8)
+                                    if (isMailto && (domNow.elements.size < 4 || FastAccessibilityActuator.isImePackage(domNow.activePkg))) {
+                                        Log.i(TAG, "MAILTO-IME-HIDE dismissing keyboard (fg=${domNow.activePkg}, el=${domNow.elements.size}) to expose Send button")
+                                        FastAccessibilityActuator.executeStep(MacroStep.Back)
+                                        delay(260L)
+                                        domNow = FastAccessibilityActuator.scrapeFullDom(maxElements = 55, publishToOverlay = false, buildDump = false)
+                                    }
+                                    domNow
+                                } else if (tapped) {
                                     FastAccessibilityActuator.awaitUiChangedFast(domSigBefore, maxMs = 60L, minElements = 4)
                                 } else if (direct && MORE_RE.containsMatchIn(sessionTrigger.lowercase())) {
                                     FastAccessibilityActuator.awaitUiChangedFast(domSigBefore, maxMs = 180L, minElements = 4)
@@ -1162,13 +1950,98 @@ object GeminiLiveVoiceSession {
                             }
                             val settleMs = SystemClock.elapsedRealtime() - settleT0
                             turnSettleMs += settleMs
+                            val ctxHop = appCtx
+                            val hopText = if (forceContinueAfterOpen) sessionTrigger else ""
+                            val hopPacket = if (ctxHop != null) {
+                                val hopIntent = IntentContextBus.buildForTurn(hopText, IntentContextBus.SRC_HOP_FOLLOWUP)
+                                val packedHop = PerceptionAssembler.captureAndPack(
+                                    ctx = ctxHop,
+                                    intent = hopIntent,
+                                    turnGen = curGen,
+                                    forceFreshDom = forceContinueAfterOpen || !LiveDomIndex.isFreshFor(freshDom.activePkg, maxAgeMs = 160L),
+                                    maxDomElements = 55,
+                                    allowOcr = true
+                                )
+                                val emittedHop = ContextWireEmitter.emitToOpcodeIr(
+                                    packedHop.frame, emptyList(), curGen, packedHop.loopWarning
+                                )
+                                PerceptionAssembler.logMetrics(packedHop, emittedHop.wireUs)
+                                onBenchPerceptMetrics?.invoke(
+                                    packedHop.domUs, packedHop.ocrUs, packedHop.telUs, packedHop.histUs,
+                                    packedHop.packUs, emittedHop.wireUs, packedHop.ocrFusedCount, packedHop.totalBytes
+                                )
+                                sendPackedVisualIfPresent(ws, packedHop)
+                                if (packedHop.frame.elementsLength < 3 && packedHop.frame.frameBytesLength == 0) {
+                                    scope.launch { sendFreshScreenFrame(ws) }
+                                }
+                                WorkflowPreferenceStore.appendPrefsWire(emittedHop.text)
+                            } else {
+                                if (freshDom.elements.size < 3) scope.launch { sendFreshScreenFrame(ws) }
+                                OpcodeIrEngine.compileInputPacket(hopText, emptyList(), freshDom, curGen)
+                            }
                             Log.i(TAG, "LAT g=$curGen gemini=${geminiMs}ms exec=${execMs}ms settle=${settleMs}ms fg=${freshDom.activePkg}")
                             onBenchLatency?.invoke(geminiMs, execMs, settleMs)
-                            if (freshDom.elements.size < 3) scope.launch { sendFreshScreenFrame(ws) }
                             resultObj.put("ok", allOk)
+                            resultObj.put("g", curGen)
                             resultObj.put("n", doneList.size)
                             if (parsed.stoppedForFreshDom) resultObj.put("next", 1)
-                            resultObj.put("d", OpcodeIrEngine.compileInputPacket("", emptyList(), freshDom, curGen))
+                            if (inChatMode && forceContinueAfterOpen) {
+                                finishDisambigAudioAndResumeMic("chat-multi-hop", resumeMic = false)
+                                resultObj.put("chat_mode", true)
+                                resultObj.put("continue_task", sessionTrigger)
+                                resultObj.put(
+                                    "hint",
+                                    "Screen is open. Do NOT ask confirmation — immediately finish '$sessionTrigger' (e.g. tap Send using T:id or E:Send from d) with x(c=\"...;N\",g=$curGen)!"
+                                )
+                            } else if (inChatMode) {
+                                pendingVoiceQuestion = ""
+                                pendingVoiceRecycle = false
+                                resultObj.put("chat_mode", true)
+                                resultObj.put("speak_reply_now", true)
+                                resultObj.put(
+                                    "hint",
+                                    "Action finished (ok=$allOk). Speak a brief natural reply to the user in voice (1-2 sentences) and continue the chat."
+                                )
+                            } else if (inTeachMode && continueTeachAfterOpen) {
+                                resultObj.put("teach_mode", true)
+                                resultObj.put("continue_teach_step", lastTeachGuidance)
+                                resultObj.put(
+                                    "hint",
+                                    "App is now open. Finish the rest of user's guided instruction '$lastTeachGuidance' on this screen using T:id/E: from d (WITHOUT ;N)."
+                                )
+                            } else if (inTeachMode) {
+                                val fallbackReply = if (allOk) "Ho gaya, ab kya karun?" else "Button nahi mila, kahan tap karun?"
+                                pendingVoiceQuestion = fallbackReply
+                                pendingVoiceRecycle = false
+                                resultObj.put("teach_mode", true)
+                                resultObj.put("teach_step_ok", allOk)
+                                resultObj.put("taught_steps_count", WorkflowTeachController.stepCount())
+                                resultObj.put("speak_brief_hi_now", true)
+                                resultObj.put(
+                                    "hint",
+                                    if (allOk) {
+                                        "Guided step done. Speak ONE ultra-short Hindi prompt (<=6 words, e.g. 'Ho gaya, ab kya karun?') and STOP to wait for next TEACH_STEP or TEACH_FINISH."
+                                    } else {
+                                        "Guided step failed ($lastFailedReason). Speak ONE ultra-short Hindi prompt (<=8 words, e.g. 'Button nahi mila, kahan tap karun?') and STOP to wait for user guidance."
+                                    }
+                                )
+                            } else if ((!allOk && (turnFailCount >= 2 || resultObj.optBoolean("not_installed", false))) ||
+                                (turnHopCount >= 6 && !fusedDone)
+                            ) {
+                                val reason = lastFailedReason.ifBlank { "kai steps ke baad bhi complete nahi hua" }
+                                lastFailedReason = reason
+                                resultObj.put("failed_repeatedly", true)
+                                if (turnHopCount >= 6) resultObj.put("hop_limit_reached", true)
+                                resultObj.put("failure_reason", reason)
+                                resultObj.put(
+                                    "hint",
+                                    "Task '$sessionTrigger' failed ($reason). STOP tapping! Call ask_to_teach(intent, task_phrase, question_hi, failure_reason, g) NOW: briefly tell the user WHY it failed in Hindi/Hinglish and ask how to do it so you can save it permanently for the future."
+                                )
+                            } else if (forceContinueAfterOpen) {
+                                resultObj.put("continue_task", sessionTrigger)
+                                resultObj.put("hint", "App is open. Echo g=$curGen, tap buttons with T:id from d (clear calculator first if needed), and end with ;N.")
+                            }
+                            resultObj.put("d", hopPacket)
                         }
                     }
                 }
@@ -1486,6 +2359,203 @@ object GeminiLiveVoiceSession {
                         resultObj.put("error", if (refuseSave) "repeated_steps_not_saved" else "no_steps_recorded_yet")
                     }
                 }
+                "ask_disambiguate" -> {
+                    val callGen = if (args.has("g")) args.optLong("g", -1L) else -1L
+                    val curGen = taskGen.get()
+                    if ((callGen in 0L until curGen) || !isActive) {
+                        resultObj.put("ok", true)
+                        resultObj.put("stale", 1)
+                    } else {
+                        val intentKey = args.optString("intent", "").trim()
+                        val questionHi = args.optString("question_hi", "").trim()
+                        val optionsCsv = args.optString("options_csv", "").trim()
+                        val pendingTask = args.optString("pending_task", sessionTrigger).trim()
+                        WorkflowDisambiguator.arm(intentKey, questionHi, optionsCsv, pendingTask, curGen)
+                        val shortOpts = optionsCsv.split(',')
+                            .map { it.substringBefore('=').trim() }
+                            .filter { it.isNotEmpty() }
+                            .joinToString(" / ")
+                        TeachOverlayController.flashGeminiPerforming(
+                            questionHi.ifBlank { "App chuniye" }.take(46),
+                            shortOpts.ifBlank { intentKey }.take(38)
+                        )
+                        TeachOverlayController.updateStatus(
+                            heard = FastVoiceService.lastHeard,
+                            status = questionHi.ifBlank { "Waiting for choice ($intentKey)" },
+                            isTeach = true,
+                            isBusy = false
+                        )
+                        pendingVoiceQuestion = questionHi
+                        pendingVoiceRecycle = false
+                        resultObj.put("ok", true)
+                        resultObj.put("awaiting_user_reply", true)
+                        resultObj.put("speak_question_now", true)
+                        resultObj.put("question_to_speak", questionHi)
+                        resultObj.put("intent", WorkflowPreferenceStore.sanitizeIntentKey(intentKey))
+                    }
+                }
+                "ask_to_teach" -> {
+                    val callGen = if (args.has("g")) args.optLong("g", -1L) else -1L
+                    val curGen = taskGen.get()
+                    val isTeachDrift = isActive && callGen in 0L until curGen &&
+                        (activeHopGen == curGen || (wsMinGen > 0L && callGen < wsMinGen))
+                    if (!isActive || ((callGen in 0L until curGen) && !isTeachDrift)) {
+                        resultObj.put("ok", true)
+                        resultObj.put("stale", 1)
+                    } else {
+                        val intentKey = args.optString("intent", "").trim()
+                        val taskPhrase = args.optString("task_phrase", sessionTrigger).trim().ifBlank { sessionTrigger }
+                        val questionHi = args.optString("question_hi", "").trim()
+                            .ifBlank { "Ye main nahi kar paya, step by step sikhao — pehle kya karun?" }
+                        val failureReason = args.optString("failure_reason", lastFailedReason).trim()
+                        val armed = WorkflowTeachController.arm(intentKey, taskPhrase, questionHi, failureReason, curGen)
+                        TeachOverlayController.flashGeminiPerforming(
+                            "Sikhao: ${armed.taskPhrase.take(30)}",
+                            questionHi.take(40)
+                        )
+                        TeachOverlayController.updateStatus(
+                            heard = FastVoiceService.lastHeard,
+                            status = questionHi,
+                            isTeach = true,
+                            isBusy = false
+                        )
+                        pendingVoiceQuestion = questionHi
+                        pendingVoiceRecycle = false
+                        resultObj.put("ok", true)
+                        resultObj.put("awaiting_user_reply", true)
+                        resultObj.put("teach_mode", true)
+                        resultObj.put("speak_question_now", true)
+                        resultObj.put("question_to_speak", questionHi)
+                        resultObj.put("intent", armed.intent)
+                    }
+                }
+                "save_workflow_pref" -> {
+                    val callGen = if (args.has("g")) args.optLong("g", -1L) else -1L
+                    val curGen = taskGen.get()
+                    val ctx = appCtx
+                    val isPrefDrift = isActive && callGen in 0L until curGen &&
+                        (activeHopGen == curGen || (wsMinGen > 0L && callGen < wsMinGen))
+                    if ((!isActive || ((callGen in 0L until curGen) && !isPrefDrift)) || ctx == null) {
+                        resultObj.put("ok", true)
+                        resultObj.put("stale", 1)
+                    } else {
+                        val activeTeach = WorkflowTeachController.current()
+                        val rawOpsTpl = args.optString("opcode_template", "").trim()
+                            .ifBlank { activeTeach?.recordedOpcodes?.joinToString(";").orEmpty() }
+                        val rawTrig = args.optString("trigger_phrase", "").trim()
+                            .ifBlank { activeTeach?.taskPhrase.orEmpty() }
+                        val rawPkg = args.optString("target_pkg", "").trim()
+                            .ifBlank { activeTeach?.lastTargetPkg.orEmpty() }
+                        val rawIntent = args.optString("intent", "").trim()
+                            .ifBlank { activeTeach?.intent.orEmpty() }
+                        val rawMethod = args.optString("method", if (activeTeach != null) "TAUGHT_WORKFLOW" else "OPEN_URL")
+                        val confirmHi = args.optString("confirm_hi", "").trim().ifBlank {
+                            if (activeTeach != null) "Save ho gaya, aage se yaad rakhunga" else ""
+                        }
+                        val pref = WorkflowPreferenceStore.WorkflowPref(
+                            intent = rawIntent,
+                            targetPkg = rawPkg,
+                            appLabel = args.optString("app_label", ""),
+                            method = rawMethod,
+                            opcodeTemplate = rawOpsTpl,
+                            notes = args.optString("notes", ""),
+                            triggerPhrase = rawTrig
+                        )
+                        val saved = WorkflowPreferenceStore.saveAndSync(ctx, pref)
+                        pendingTeachFinishSave = false
+                        WorkflowDisambiguator.clear()
+                        WorkflowTeachController.clear()
+                        if (saved == null) {
+                            resultObj.put("ok", false)
+                            resultObj.put("err", "invalid_workflow_pref")
+                        } else {
+                            TeachOverlayController.flashFastestTask(
+                                "SAVED: ${saved.intent}",
+                                "${saved.appLabel} (${saved.targetPkg.ifBlank { saved.method }})"
+                            )
+                            resultObj.put("ok", true)
+                            resultObj.put("saved_intent", saved.intent)
+                            resultObj.put("target_pkg", saved.targetPkg)
+                            resultObj.put("synced_cloud", true)
+
+                            val rawExec = args.optString("execute_ops", "").trim()
+                            if (rawExec.isEmpty()) {
+                                if (confirmHi.isNotEmpty() && !GeminiLearnerService.suppressAutoCommit) {
+                                    pendingVoiceQuestion = confirmHi
+                                    pendingVoiceRecycle = true
+                                    resultObj.put("speak_confirm_now", true)
+                                    resultObj.put("confirm_to_speak", confirmHi)
+                                } else {
+                                    taskDone = !GeminiLearnerService.suppressAutoCommit
+                                }
+                            } else {
+                                val fusedDone = FUSED_DONE_RE.containsMatchIn(rawExec)
+                                val ops = rawExec.replace(FUSED_DONE_RE, "")
+                                val parsed = OpcodeIrEngine.parseOpcodeProgram(ops)
+                                if (parsed.isNoop) {
+                                    taskDone = !GeminiLearnerService.suppressAutoCommit
+                                } else if (parsed.badTokens == 0 && parsed.steps.isNotEmpty()) {
+                                    val triggersBraveYtSong = parsed.steps.any {
+                                        it is MacroStep.SystemAction && it.op == SystemOp.APP_SEARCH &&
+                                            (it.target.equals("brave youtube", ignoreCase = true) ||
+                                                ((it.target.equals("song", ignoreCase = true) || it.target.equals("music", ignoreCase = true)) &&
+                                                    WorkflowPreferenceStore.isBraveYoutubeSongPref()))
+                                    }
+                                    if (triggersBraveYtSong) {
+                                        FastVoiceService.enterMediaHoldFromExternal("gemini-pref-play")
+                                    }
+                                    val domSigBefore = FastAccessibilityActuator.domSignature(FastAccessibilityActuator.lastDomSnapshot)
+                                    val (allOk, doneList) = FastAccessibilityActuator.executeFastBatch(parsed.steps)
+                                    for (st in doneList) recordStepDeduped(st)
+                                    resultObj.put("executed", doneList.size)
+                                    resultObj.put("exec_ok", allOk)
+                                    val forceContinueAfterOpen = allOk &&
+                                        WorkflowDisambiguator.needsInAppContinuation(sessionTrigger, doneList)
+                                    if (fusedDone && allOk && !parsed.stoppedForFreshDom && !forceContinueAfterOpen) {
+                                        taskDone = !GeminiLearnerService.suppressAutoCommit
+                                    } else {
+                                        val opened = doneList.lastOrNull() as? MacroStep.OpenApp
+                                        if (parsed.sawOpenApp && opened != null) {
+                                            FastAccessibilityActuator.waitForAppWindow(
+                                                opened.packageName.ifBlank { opened.appLabel },
+                                                timeoutMs = 900L
+                                            )
+                                        }
+                                        val freshDom = FastAccessibilityActuator.awaitUiChangedFast(
+                                            domSigBefore,
+                                            maxMs = if (forceContinueAfterOpen) 320L else 120L,
+                                            minElements = if (forceContinueAfterOpen) 8 else 4
+                                        )
+                                        val hopText = if (forceContinueAfterOpen) sessionTrigger else ""
+                                        val hopIntent = IntentContextBus.buildForTurn(hopText, IntentContextBus.SRC_HOP_FOLLOWUP)
+                                        val packedHop = PerceptionAssembler.captureAndPack(
+                                            ctx = ctx,
+                                            intent = hopIntent,
+                                            turnGen = curGen,
+                                            forceFreshDom = true,
+                                            maxDomElements = 55,
+                                            allowOcr = true
+                                        )
+                                        val emittedHop = ContextWireEmitter.emitToOpcodeIr(
+                                            packedHop.frame, emptyList(), curGen, packedHop.loopWarning
+                                        )
+                                        sendPackedVisualIfPresent(ws, packedHop)
+                                        resultObj.put("g", curGen)
+                                        if (forceContinueAfterOpen) {
+                                            Log.i(TAG, "PREF-AUTO-CONTINUE opened ${opened?.packageName} -> finishing '$sessionTrigger'")
+                                            resultObj.put("continue_task", sessionTrigger)
+                                            resultObj.put("hint", "App is open. Echo g=$curGen, tap buttons with T:id from d (clear calculator first if needed), and end with ;N.")
+                                        }
+                                        resultObj.put("d", WorkflowPreferenceStore.appendPrefsWire(emittedHop.text))
+                                    }
+                                } else {
+                                    resultObj.put("exec_ok", false)
+                                    resultObj.put("err", "bad_execute_ops")
+                                }
+                            }
+                        }
+                    }
+                }
                 "ignore_non_task" -> {
                     resultObj.put("ok", true)
                     resultObj.put("stay_silent", true)
@@ -1521,6 +2591,14 @@ object GeminiLiveVoiceSession {
         }
         toolRespsSent.incrementAndGet()
         if (running.get() && ws === currentWs) {
+            val voiceQ = pendingVoiceQuestion
+            if (voiceQ != null) {
+                prepareDisambigAudioOutput(voiceQ, recycleOnDone = pendingVoiceRecycle)
+                voicePromptRespSentAtMs = SystemClock.elapsedRealtime()
+            }
+            if (!closeAfterResponse && !WorkflowDisambiguator.isAwaitingReply() && !WorkflowTeachController.isTeaching()) {
+                activeHopGen = taskGen.get()
+            }
             lastToolRespSentMs = SystemClock.elapsedRealtime()
             runCatching { ws.send(respMsg.toString()) }
             scheduleTailCheck()
@@ -1688,21 +2766,143 @@ object GeminiLiveVoiceSession {
         return (maxAmp / 12000f).coerceIn(0f, 1f)
     }
 
+    private fun ensureDisambigAudioTrack() {
+        synchronized(audioTrackLock) {
+            if (audioTrack != null) return
+            val ctx = appCtx
+            val am = ctx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            var speakerOut: AudioDeviceInfo? = null
+            if (am != null) {
+                runCatching {
+                    am.mode = AudioManager.MODE_NORMAL
+                    if (am.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                    }
+                    val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    if (curVol <= 0) {
+                        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, (maxVol * 55 / 100).coerceAtLeast(1), 0)
+                    }
+                    speakerOut = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val commSpeaker = am.availableCommunicationDevices
+                            .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                        if (commSpeaker != null) am.setCommunicationDevice(commSpeaker)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        am.isSpeakerphoneOn = true
+                    }
+                }.onFailure { Log.w(TAG, "Disambig speaker routing warning: ${it.message}") }
+            }
+            runCatching {
+                val outMin = AudioTrack.getMinBufferSize(
+                    OUT_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(4800)
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(OUT_SAMPLE_RATE)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(outMin * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && speakerOut != null) {
+                    track.setPreferredDevice(speakerOut)
+                }
+                track.play()
+                audioTrack = track
+            }.onFailure { Log.w(TAG, "Disambig AudioTrack init failed: ${it.message}") }
+        }
+    }
+
+    private fun prepareDisambigAudioOutput(question: String, recycleOnDone: Boolean = false) {
+        disambigAudioDoneRunnable?.let { mainHandler.removeCallbacks(it) }
+        FastVoiceService.pauseForLiveSession()
+        disambigAudioChunks.set(0L)
+        speakerBusyUntilMs = SystemClock.elapsedRealtime()
+        pendingVoiceFallbackText = question.trim()
+        recycleAfterVoiceDone = recycleOnDone
+        allowDisambigAudio = true
+        ensureDisambigAudioTrack()
+        Log.i(TAG, "VOICE-PROMPT armed native Gemini 24kHz audio -> '$question'")
+        val watchdog = object : Runnable {
+            override fun run() {
+                if (!allowDisambigAudio) return
+                val now = SystemClock.elapsedRealtime()
+                val activelyStreaming = disambigAudioChunks.get() > 0L && (now - lastOutAudioChunkMs) < 3500L
+                if (inFlightCalls.get() > 0L || activelyStreaming) {
+                    mainHandler.postDelayed(this, 2000L)
+                    return
+                }
+                finishDisambigAudioAndResumeMic("watchdog")
+            }
+        }
+        disambigAudioDoneRunnable = watchdog
+        mainHandler.postDelayed(watchdog, 8500L)
+    }
+
+    private fun finishDisambigAudioAndResumeMic(reason: String, resumeMic: Boolean = true) {
+        disambigAudioDoneRunnable?.let { mainHandler.removeCallbacks(it) }
+        disambigAudioDoneRunnable = null
+        if (!allowDisambigAudio) return
+        allowDisambigAudio = false
+        modelSpeaking = false
+        val shouldRecycle = recycleAfterVoiceDone
+        recycleAfterVoiceDone = false
+        pendingVoiceFallbackText = ""
+        TeachOverlayController.setSpeakingState(false)
+        synchronized(audioTrackLock) {
+            val tr = audioTrack
+            audioTrack = null
+            if (tr != null) {
+                runCatching { tr.pause() }
+                runCatching { tr.flush() }
+                runCatching { tr.stop() }
+                runCatching { tr.release() }
+            }
+        }
+        Log.i(TAG, "VOICE-PROMPT ended ($reason, chunks=${disambigAudioChunks.get()}) -> resumeMic=$resumeMic recycle=$shouldRecycle")
+        if (resumeMic && !ownsAudioMic()) {
+            FastVoiceService.resumeFromLiveSession()
+        }
+        if (shouldRecycle) {
+            GeminiLearnerService.cancelSession(stopLive = false, speakFeedback = false)
+            recycleStandbyWs()
+        }
+    }
+
     private fun playPcm24k(pcm: ByteArray) {
-        if (SILENT_EXECUTION_MODE) return
-        val track = audioTrack ?: return
-        val now = SystemClock.elapsedRealtime()
-        val frames = (pcm.size / 2).toLong().coerceAtLeast(1L)
-        val durationMs = ((frames * 1000L) / OUT_SAMPLE_RATE).coerceAtLeast(1L)
-        modelSpeaking = true
-        TeachOverlayController.setSpeakingState(true)
-        val outLvl = pcm16PeakLevel(pcm, pcm.size)
-        TeachOverlayController.pushAudioLevel(outLvl)
-        VoiceLevelBus.pushNormalizedLevel(outLvl)
-        lastOutAudioChunkMs = now
-        speakerBusyUntilMs = maxOf(speakerBusyUntilMs, now) + durationMs
-        totalOutFramesWritten.addAndGet(frames)
-        runCatching { track.write(pcm, 0, pcm.size) }
+        if (SILENT_EXECUTION_MODE && !allowDisambigAudio) return
+        if (audioTrack == null && allowDisambigAudio) ensureDisambigAudioTrack()
+        synchronized(audioTrackLock) {
+            val track = audioTrack ?: return
+            val now = SystemClock.elapsedRealtime()
+            val frames = (pcm.size / 2).toLong().coerceAtLeast(1L)
+            val durationMs = ((frames * 1000L) / OUT_SAMPLE_RATE).coerceAtLeast(1L)
+            modelSpeaking = true
+            TeachOverlayController.setSpeakingState(true)
+            val outLvl = pcm16PeakLevel(pcm, pcm.size)
+            TeachOverlayController.pushAudioLevel(outLvl)
+            VoiceLevelBus.pushNormalizedLevel(outLvl)
+            lastOutAudioChunkMs = now
+            lastActivityAtMs = now
+            speakerBusyUntilMs = maxOf(speakerBusyUntilMs, now) + durationMs
+            totalOutFramesWritten.addAndGet(frames)
+            if (allowDisambigAudio) disambigAudioChunks.incrementAndGet()
+            runCatching { track.write(pcm, 0, pcm.size) }
+        }
     }
 
     private fun flushAudioTrack() {

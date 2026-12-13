@@ -61,7 +61,6 @@
       '<div style="font-size:clamp(34px,11vmin,76px);font-weight:200;font-variant-numeric:tabular-nums;letter-spacing:.04em"></div>' +
       '<div style="font-size:13px;color:#8a8079"></div></div>' +
       '<div style="position:absolute;right:16px;bottom:calc(env(safe-area-inset-bottom,0px) + 16px);display:flex;gap:10px">' +
-      '<button style="' + btn + '" aria-label="Sound and vibration">🔊</button>' +
       '<button style="' + btn + '" aria-label="Close">✕</button></div>';
     document.body.appendChild(el);
 
@@ -110,61 +109,6 @@
       k.fillRect(0, 0, 96, 96);
       return c;
     });
-
-    var AC = window.AudioContext || window.webkitAudioContext;
-    var ac = AC ? new AC() : null, gain = null, comp = null, on = true;
-    if (ac) {
-      gain = ac.createGain();
-      gain.gain.value = 0;
-      comp = ac.createDynamicsCompressor();
-      comp.connect(ac.destination);
-      gain.connect(comp);
-      // 69 Hz sub-bass drone + harmonics so phone speakers can actually reproduce it
-      [[69, .5], [69.6, .5], [138, .2], [207, .08], [276, .04]].forEach(function (t) {
-        var o = ac.createOscillator(), v = ac.createGain();
-        o.frequency.value = t[0];
-        v.gain.value = t[1];
-        o.connect(v);
-        v.connect(gain);
-        o.start();
-      });
-      var lfo = ac.createOscillator(), lg = ac.createGain();
-      lfo.frequency.value = .11;
-      lg.gain.value = .04;
-      lfo.connect(lg);
-      lg.connect(gain.gain);
-      lfo.start();
-      ac.resume();
-      gain.gain.setTargetAtTime(.16, ac.currentTime, 1.5);
-    }
-    var RUMBLE = [];
-    for (var ri = 0; ri < 96; ri++) RUMBLE.push(7); // 7 ms on / 7 ms off ~ 71 Hz haptic buzz
-    function buzz(p) {
-      if (!on) return;
-      var ok = false;
-      try { ok = navigator.vibrate ? navigator.vibrate(p) : false; } catch (_) {}
-      if (!ok) {
-        try {
-          var ms = Array.isArray(p) ? p.reduce(function (s, v) { return s + v; }, 0) : p;
-          if (window.NativeBridge && NativeBridge.vibrate) NativeBridge.vibrate(Math.round(Math.min(1000, Math.max(10, ms))));
-        } catch (_) {}
-      }
-    }
-    function boom() {
-      if (!ac || !comp || !on) return;
-      var o = ac.createOscillator(), v = ac.createGain(), t0 = ac.currentTime;
-      o.type = 'sine';
-      o.frequency.setValueAtTime(138, t0);
-      o.frequency.exponentialRampToValueAtTime(34, t0 + 2.4);
-      v.gain.setValueAtTime(0, t0);
-      v.gain.linearRampToValueAtTime(.7, t0 + .05);
-      v.gain.exponentialRampToValueAtTime(.001, t0 + 3.2);
-      o.connect(v);
-      v.connect(comp);
-      o.start(t0);
-      o.stop(t0 + 3.3);
-    }
-    function level(v, tau) { if (ac) gain.gain.setTargetAtTime(on ? v : 0, ac.currentTime, tau); }
 
     var mem = navigator.deviceMemory || 4, cores = navigator.hardwareConcurrency || 4;
     var tier = mem >= 6 && cores >= 8 ? 2 : mem <= 3 || cores <= 4 ? 0 : 1;
@@ -248,19 +192,12 @@
       }
       x.restore();
 
-      var whole = Math.ceil(left);
       if (B) {
-        if (!banged) { banged = true; rumbleAt = now + 160; buzz([420, 60].concat(RUMBLE.slice(0, 50))); level(.45, .15); boom(); }
-        else if (now - rumbleAt > 680) { rumbleAt = now; buzz(RUMBLE); }
+        banged = true;
         clock.textContent = 'Big bang';
         label.textContent = 'A new universe is forming';
       } else {
-        if (banged) { banged = false; level(.16, 2); }
-        if (whole !== sec) {
-          sec = whole;
-          if (whole <= 10) buzz(RUMBLE.slice(0, (11 - whole) * 9));
-          else if (whole % 3 === 0) buzz(20);
-        }
+        banged = false;
         var m = Math.floor(left / 60), s = (left % 60).toFixed(1);
         clock.textContent = '0' + m + ':' + (s.length < 4 ? '0' : '') + s;
         label.textContent = 'until the black hole explodes';
@@ -274,37 +211,22 @@
       dragPitch = Math.max(-.6, Math.min(.4, dragPitch + (e.clientY - last[1]) * .003));
       last = [e.clientX, e.clientY];
     };
-    el.onpointerup = el.onpointercancel = function () { last = null; if (ac) ac.resume(); };
+    el.onpointerup = el.onpointercancel = function () { last = null; };
 
     function tilt(e) {
       if (e.gamma === null) return;
       tiltX += (e.gamma / 90 * .35 - tiltX) * .08;
       tiltY += (Math.max(-1, Math.min(1, (e.beta - 45) / 90)) * .15 - tiltY) * .08;
     }
-    function visibility() {
-      if (!ac) return;
-      if (document.hidden) ac.suspend();
-      else ac.resume();
-    }
     window.addEventListener('deviceorientation', tilt);
     window.addEventListener('resize', size);
-    document.addEventListener('visibilitychange', visibility);
 
-    buttons[0].onclick = function () {
-      on = !on;
-      this.textContent = on ? '🔊' : '🔇';
-      level(.16, .2);
-      if (!on && navigator.vibrate) navigator.vibrate(0);
-    };
-    buttons[1].onclick = function () { close(); };
+    buttons[0].onclick = function () { close(); };
 
     close = function () {
       cancelAnimationFrame(raf);
       window.removeEventListener('deviceorientation', tilt);
       window.removeEventListener('resize', size);
-      document.removeEventListener('visibilitychange', visibility);
-      if (navigator.vibrate) navigator.vibrate(0);
-      if (ac) ac.close();
       var lose = gl && gl.getExtension('WEBGL_lose_context');
       if (lose) lose.loseContext();
       el.remove();

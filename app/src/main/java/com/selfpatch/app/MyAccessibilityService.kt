@@ -3,6 +3,9 @@ package com.selfpatch.app
 import android.accessibilityservice.AccessibilityService
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import com.selfpatch.app.context.DeviceTelemetryStore
+import com.selfpatch.app.context.LiveDomIndex
+import com.selfpatch.app.context.LocalOcrEngine
 import com.selfpatch.app.fastvoice.CommandRegistry
 import com.selfpatch.app.fastvoice.FastAccessibilityActuator
 import com.selfpatch.app.fastvoice.FastVoiceService
@@ -22,6 +25,9 @@ class MyAccessibilityService : AccessibilityService() {
         instance = this
         isRunning = true
         val warmCtx = applicationContext
+        DeviceTelemetryStore.init(warmCtx)
+        LiveDomIndex.onServiceConnected(this)
+        LocalOcrEngine.warmUpAsync()
         Thread({ CommandRegistry.init(warmCtx) }, "SelfPatchWarm").start()
         TeachOverlayController.attach(this)
         Log.i(TAG, "AccessibilityService connected -> starting unified voice + always-visible overlay")
@@ -31,9 +37,13 @@ class MyAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString()
         if (!pkg.isNullOrBlank()) lastPackage = pkg
+        DeviceTelemetryStore.onAccessibilityEvent(event)
         // Suppress background DOM Binder scrapes during live batch replay to prevent IPC contention
         if (!FastAccessibilityActuator.isBatchRunning) {
-            FastAccessibilityActuator.warmHotDomAsync(force = false)
+            LiveDomIndex.onAccessibilityEvent(this, event)
+            if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                FastAccessibilityActuator.warmHotDomAsync(force = false)
+            }
         }
     }
 
@@ -43,6 +53,7 @@ class MyAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        LiveDomIndex.onServiceDisconnected()
         TeachOverlayController.onAccessibilityDisconnected()
         if (instance === this) instance = null
         isRunning = false

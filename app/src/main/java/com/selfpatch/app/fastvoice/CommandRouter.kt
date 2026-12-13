@@ -270,7 +270,11 @@ object CommandRouter {
                 SystemOp.CLEAR_TEXT -> FastAccessibilityActuator.executeClearTextReflex().second
                 SystemOp.KEY_ENTER -> FastAccessibilityActuator.executePressEnterReflex().second
                 SystemOp.KEY_DELETE -> FastAccessibilityActuator.executeBackspaceReflex().second
-                SystemOp.OPEN_URL -> openUrlDirect(ctx, action.target.ifBlank { action.value })
+                SystemOp.OPEN_URL -> openUrlDirect(
+                    ctx,
+                    action.target.ifBlank { action.value },
+                    explicitPkg = if (action.target.isNotBlank()) action.value else ""
+                )
                 SystemOp.MAPS_SEARCH -> openMapsRouteOrSearch(ctx, action.target.ifBlank { action.value }, forceRoute = false)
                 SystemOp.MAPS_ROUTE -> openMapsRouteOrSearch(ctx, action.target.ifBlank { action.value }, forceRoute = true)
                 SystemOp.APP_SEARCH -> openAppSearchDirect(ctx, action.target, action.value)
@@ -359,15 +363,89 @@ object CommandRouter {
         return if (ShizukuShell.runFast("input keyevent $keyCode")) tag else "no_audio_mgr"
     }
 
-    private fun openUrlDirect(ctx: Context, rawUrl: String): String {
+    private fun openSettingDirect(ctx: Context, rawSpec: String): String {
+        val spec = rawSpec.trim()
+        val action = if (spec.startsWith("android.settings.", ignoreCase = true)) {
+            spec
+        } else {
+            val slug = spec.removePrefix("settings://").trim().lowercase()
+            when (slug) {
+                "wifi", "wi-fi" -> Settings.ACTION_WIFI_SETTINGS
+                "bluetooth", "bt" -> Settings.ACTION_BLUETOOTH_SETTINGS
+                "display", "brightness", "screen" -> Settings.ACTION_DISPLAY_SETTINGS
+                "sound", "volume", "audio" -> Settings.ACTION_SOUND_SETTINGS
+                "battery", "power" -> Intent.ACTION_POWER_USAGE_SUMMARY
+                "location", "gps" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+                "apps", "applications" -> Settings.ACTION_APPLICATION_SETTINGS
+                "accessibility", "a11y" -> Settings.ACTION_ACCESSIBILITY_SETTINGS
+                "storage" -> Settings.ACTION_INTERNAL_STORAGE_SETTINGS
+                "security" -> Settings.ACTION_SECURITY_SETTINGS
+                "network", "mobile", "data", "sim" -> Settings.ACTION_WIRELESS_SETTINGS
+                "airplane", "flight" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
+                "developer", "dev" -> Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS
+                "date", "time" -> Settings.ACTION_DATE_SETTINGS
+                "language", "locale" -> Settings.ACTION_LOCALE_SETTINGS
+                "vpn" -> Settings.ACTION_VPN_SETTINGS
+                "notification", "notifications" -> Settings.ACTION_APP_NOTIFICATION_SETTINGS
+                else -> Settings.ACTION_SETTINGS
+            }
+        }
+        val started = runCatching {
+            ctx.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        }.getOrDefault(false)
+        if (!started) {
+            ctx.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return "setting:fallback"
+        }
+        return "setting:$action"
+    }
+
+    private fun openUrlDirect(ctx: Context, rawUrl: String, explicitPkg: String = ""): String {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) return "err:empty_url"
+        if (trimmed.startsWith("settings://", true) || trimmed.startsWith("android.settings.", true)) {
+            return openSettingDirect(ctx, trimmed)
+        }
+        if (trimmed.startsWith("mailto:", true)) {
+            val uri = Uri.parse(trimmed)
+            val mailPkg = explicitPkg.trim().ifBlank {
+                WorkflowPreferenceStore.preferredPackageFor("SEND_EMAIL").ifBlank { "com.google.android.gm" }
+            }
+            val targeted = Intent(Intent.ACTION_SENDTO, uri)
+                .setPackage(mailPkg)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { ctx.startActivity(targeted); true }.getOrDefault(false)) {
+                Log.i(TAG, "MAILTO pkg=$mailPkg uri=$trimmed")
+                return "mailto:$mailPkg"
+            }
+            val fallback = Intent(Intent.ACTION_SENDTO, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return if (runCatching { ctx.startActivity(fallback); true }.getOrDefault(false)) {
+                "mailto:default"
+            } else {
+                "err:no_mail_app"
+            }
+        }
         val normalized = if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
             trimmed
         } else {
             "https://$trimmed"
         }
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalized))
+        val uri = Uri.parse(normalized)
+        val targetPkg = explicitPkg.trim().ifBlank {
+            WorkflowPreferenceStore.preferredPackageFor("OPEN_WEBSITE")
+        }
+        if (targetPkg.isNotEmpty()) {
+            val targeted = Intent(Intent.ACTION_VIEW, uri)
+                .setPackage(targetPkg)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { ctx.startActivity(targeted); true }.getOrDefault(false)) {
+                Log.i(TAG, "URL-PREF pkg=$targetPkg url=$normalized")
+                return "url:$targetPkg:$normalized"
+            }
+            Log.w(TAG, "URL-PREF pkg=$targetPkg failed -> untargeted fallback")
+        }
+        val intent = Intent(Intent.ACTION_VIEW, uri)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         ctx.startActivity(intent)
         return "url:$normalized"
@@ -390,7 +468,8 @@ object CommandRouter {
                 Uri.parse("geo:0,0?q=${Uri.encode(q)}")
             }
         }
-        val mapsPkg = "com.google.android.apps.maps"
+        val mapsPkg = WorkflowPreferenceStore.preferredPackageFor("NAVIGATE_MAPS")
+            .ifBlank { "com.google.android.apps.maps" }
         val targeted = Intent(Intent.ACTION_VIEW, uri)
             .setPackage(mapsPkg)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -407,6 +486,37 @@ object CommandRouter {
         if (q.isEmpty()) return "err:empty_search_query"
         val enc = Uri.encode(q)
 
+        if (app == "song" || app == "music" || app == "play_song") {
+            if (WorkflowPreferenceStore.isBraveYoutubeSongPref()) {
+                return playYoutubeInBrave(ctx, q)
+            }
+            val songPkg = WorkflowPreferenceStore.preferredPackageFor("PLAY_SONG")
+            if (songPkg.isNotEmpty()) {
+                val mediaUri = when {
+                    songPkg.contains("spotify", true) -> "https://open.spotify.com/search/$enc"
+                    songPkg.contains("youtube.music", true) -> "https://music.youtube.com/search?q=$enc"
+                    songPkg.contains("youtube", true) -> "https://www.youtube.com/results?search_query=$enc"
+                    else -> ""
+                }
+                if (mediaUri.isNotEmpty()) {
+                    val targeted = Intent(Intent.ACTION_VIEW, Uri.parse(mediaUri))
+                        .setPackage(songPkg)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (runCatching { ctx.startActivity(targeted); true }.getOrDefault(false)) {
+                        return "song_pref:$songPkg:$q"
+                    }
+                }
+                val playIntent = Intent(android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+                    .setPackage(songPkg)
+                    .putExtra(android.app.SearchManager.QUERY, q)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (runCatching { ctx.startActivity(playIntent); true }.getOrDefault(false)) {
+                    return "song_pref:$songPkg:$q"
+                }
+            }
+            return playYoutubeInBrave(ctx, q)
+        }
+
         val (uriStr, preferredPkg) = when {
             app.contains("maps") || app == "map" -> return openMapsRouteOrSearch(ctx, q, forceRoute = false)
             app.contains("brave") && app.contains("youtube") -> return playYoutubeInBrave(ctx, q)
@@ -414,14 +524,33 @@ object CommandRouter {
                 "https://music.youtube.com/search?q=$enc" to "com.google.android.apps.youtube.music"
             app.contains("youtube") || app == "yt" ->
                 "https://www.youtube.com/results?search_query=$enc" to "com.google.android.youtube"
+            app.contains("spotify") ->
+                "https://open.spotify.com/search/$enc" to "com.spotify.music"
             app.contains("play") || app.contains("vending") ->
                 "market://search?q=$enc" to "com.android.vending"
             app.contains("brave") ->
                 "https://search.brave.com/search?q=$enc" to "com.brave.browser"
             app.contains("chrome") ->
                 "https://www.google.com/search?q=$enc" to "com.android.chrome"
-            else ->
-                "https://www.google.com/search?q=$enc" to ""
+            app.isEmpty() || app == "web" || app == "browser" || app == "search" || app == "web_search" || app == "google" -> {
+                val prefPkg = WorkflowPreferenceStore.preferredPackageFor("WEB_SEARCH")
+                    .ifBlank { WorkflowPreferenceStore.preferredPackageFor("OPEN_WEBSITE") }
+                val searchUrl = if (prefPkg.contains("brave", true)) {
+                    "https://search.brave.com/search?q=$enc"
+                } else {
+                    "https://www.google.com/search?q=$enc"
+                }
+                searchUrl to prefPkg
+            }
+            app.contains('.') -> {
+                val searchUrl = if (app.contains("brave", true)) {
+                    "https://search.brave.com/search?q=$enc"
+                } else {
+                    "https://www.google.com/search?q=$enc"
+                }
+                searchUrl to app
+            }
+            else -> return "err:unsupported_search_target:$app"
         }
 
         val uri = Uri.parse(uriStr)

@@ -17,6 +17,8 @@ import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.selfpatch.app.MyAccessibilityService
+import com.selfpatch.app.context.ActionHistoryRing
+import com.selfpatch.app.context.LiveDomIndex
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayOutputStream
@@ -132,17 +134,24 @@ object FastAccessibilityActuator {
         }
     }
 
+    fun isImePackage(pkg: String): Boolean {
+        if (pkg.isEmpty()) return false
+        val low = pkg.lowercase()
+        return low.contains("inputmethod") || low.contains("keyboard") ||
+            low.contains("gboard") || low.contains("swiftkey")
+    }
+
     /**
-     * Root of the REAL foreground app window. SystemUI windows (Edge Panel handle, overlay stubs) often steal
-     * rootInActiveWindow; SystemUI only counts when it covers a large part of the screen (shade / QS open).
+     * Root of the REAL foreground app window. SystemUI and IME/keyboard windows (e.g. Gboard popping up
+     * on Gmail Compose) often steal rootInActiveWindow; skip them so the underlying app DOM is scraped.
      */
     fun foregroundRoot(svc: AccessibilityService): AccessibilityNodeInfo? {
         val active = runCatching { svc.rootInActiveWindow }.getOrNull()
         val activePkg = active?.packageName?.toString().orEmpty()
-        if (active != null && activePkg != SYSTEMUI_PKG) return active
+        if (active != null && activePkg != SYSTEMUI_PKG && !isImePackage(activePkg)) return active
         val dm = svc.resources.displayMetrics
         val screenArea = (dm.widthPixels.toLong() * dm.heightPixels.toLong()).coerceAtLeast(1L)
-        if (active != null) {
+        if (active != null && !isImePackage(activePkg)) {
             val r = Rect()
             active.getBoundsInScreen(r)
             if (r.width().toLong() * r.height().toLong() * 100L >= screenArea * 45L) return active
@@ -155,7 +164,8 @@ object FastAccessibilityActuator {
                 for (w in wins) {
                     if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
                     val r = w.root ?: continue
-                    if (r.packageName?.toString() == SYSTEMUI_PKG) continue
+                    val wPkg = r.packageName?.toString().orEmpty()
+                    if (wPkg == SYSTEMUI_PKG || isImePackage(wPkg)) continue
                     if (w.layer > bestLayer) {
                         bestLayer = w.layer
                         best = r
@@ -394,13 +404,26 @@ object FastAccessibilityActuator {
     suspend fun dispatchTap(svc: AccessibilityService, x: Float, y: Float, label: String = ""): Boolean {
         TeachOverlayController.flashTapAt(x, y, label)
         val path = Path().apply { moveTo(x, y) }
-        return dispatchStroke(svc, path, FAST_TAP_DURATION_MS)
+        val fg = currentForegroundPackage().lowercase()
+        val dur = if (fg.contains("brave") || fg.contains("chrome") || fg.contains("webview") || label.startsWith("OCR")) {
+            35L
+        } else {
+            FAST_TAP_DURATION_MS
+        }
+        return dispatchStroke(svc, path, dur)
     }
 
-    fun resolveDomElement(domId: Int): DomElement? =
-        lastDomSnapshot?.elements?.firstOrNull { it.index == domId }
+    fun domHash64(): Long = LiveDomIndex.currentDomHash64()
+
+    fun resolveDomElement(domId: Int): DomElement? {
+        LiveDomIndex.resolveFusedNode(domId)?.let { return it.toLegacyDomElement() }
+        return lastDomSnapshot?.elements?.firstOrNull { it.index == domId }
+    }
 
     fun domElementToStep(el: DomElement): MacroStep {
+        if (el.codeName.startsWith("OCR:")) {
+            return MacroStep.ClickCoordinates(el.cx, el.cy)
+        }
         val label = el.text.ifBlank { el.contentDesc }
         return if (el.fullViewId.isNotBlank() || label.isNotBlank()) {
             MacroStep.ClickByTextOrId(
@@ -456,8 +479,29 @@ object FastAccessibilityActuator {
                     prevWasUiTransition -> 1100L
                     else -> 160L
                 }
-                val pkgBefore = if (step is MacroStep.OpenApp) MyAccessibilityService.lastPackage else ""
+                val pkgBefore = currentForegroundPackage()
+                val hashBefore = LiveDomIndex.currentDomHash64()
+                val stepT0 = SystemClock.elapsedRealtimeNanos()
                 val ok = runCatching { executeStep(step, waitBudgetMs = waitBudget) }.getOrDefault(false)
+                val stepUs = ((SystemClock.elapsedRealtimeNanos() - stepT0) / 1000L).toInt().coerceAtLeast(1)
+                val (tx, ty) = when (step) {
+                    is MacroStep.ClickCoordinates -> step.x to step.y
+                    is MacroStep.ClickByTextOrId -> step.fallbackX to step.fallbackY
+                    else -> -1 to -1
+                }
+                ActionHistoryRing.record(
+                    turnGen = GeminiLiveVoiceSession.currentTurnGen(),
+                    opcode = step.summary(),
+                    label = step.summary(),
+                    tx = tx,
+                    ty = ty,
+                    pkgBefore = pkgBefore,
+                    pkgAfter = currentForegroundPackage(),
+                    domHashBefore = hashBefore,
+                    domHashAfter = LiveDomIndex.currentDomHash64(),
+                    execUs = stepUs,
+                    ok = ok
+                )
                 Log.i(TAG, "FAST-BATCH [${idx + 1}/${steps.size}] ${step.summary()} -> ok=$ok")
                 if (!ok) return false to executed
                 executed.add(step)

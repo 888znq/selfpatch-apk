@@ -63,7 +63,14 @@ object GeminiMultiTaskBench {
         val hops: Int = 0,
         val replayOk: Boolean = false,
         val replayMs: Long = 0L,
-        val replaySteps: Int = 0
+        val replaySteps: Int = 0,
+        val domUs: Long = 0L,
+        val ocrUs: Long = 0L,
+        val telUs: Long = 0L,
+        val histUs: Long = 0L,
+        val packUs: Long = 0L,
+        val wireUs: Long = 0L,
+        val ocrFused: Int = 0
     )
 
     val SUITE: List<BenchCase> = listOf(
@@ -235,6 +242,7 @@ object GeminiMultiTaskBench {
         running.set(false)
         activeJob?.cancel()
         activeJob = null
+        GeminiLiveVoiceSession.onBenchPerceptMetrics = null
         GeminiLiveVoiceSession.onBenchToolExecuted = null
         GeminiLiveVoiceSession.onBenchTurnComplete = null
         GeminiLearnerService.suppressAutoCommit = false
@@ -302,6 +310,10 @@ object GeminiMultiTaskBench {
             sb.append("  hotReplay=").append(r.replayMs).append("ms/").append(r.replaySteps)
                 .append("steps (").append(replayPer).append("ms/step) ok=").append(r.replayOk)
                 .append(" gemini_calls=0 saved=").append(r.savedOk).append('\n')
+            sb.append("  percept: dom=").append(r.domUs).append("us ocr=").append(r.ocrUs / 1000L)
+                .append("ms(+").append(r.ocrFused).append(") tel=").append(r.telUs)
+                .append("us hist=").append(r.histUs).append("us pack=").append(r.packUs)
+                .append("us wire=").append(r.wireUs).append("us\n")
             if (issues.isNotEmpty()) sb.append("  issues: ").append(issues.joinToString(", ")).append('\n')
             sb.append("  ops: ").append(r.opcodes.joinToString(" | ").ifBlank { "(none)" }).append("\n\n")
         }
@@ -411,6 +423,7 @@ object GeminiMultiTaskBench {
                 MyAccessibilityService.instance?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
                 onReportReady?.invoke(report)
             } finally {
+                GeminiLiveVoiceSession.onBenchPerceptMetrics = null
                 GeminiLiveVoiceSession.onBenchLatency = null
                 GeminiLiveVoiceSession.onBenchToolExecuted = null
                 GeminiLiveVoiceSession.onBenchTurnComplete = null
@@ -505,11 +518,27 @@ object GeminiMultiTaskBench {
         val execSum = AtomicLong(0L)
         val settleSum = AtomicLong(0L)
         val hopCount = AtomicLong(0L)
+        val domUsSum = AtomicLong(0L)
+        val ocrUsSum = AtomicLong(0L)
+        val telUsSum = AtomicLong(0L)
+        val histUsSum = AtomicLong(0L)
+        val packUsSum = AtomicLong(0L)
+        val wireUsSum = AtomicLong(0L)
+        val ocrFusedSum = AtomicLong(0L)
         GeminiLiveVoiceSession.onBenchLatency = { g, e, s ->
             gemSum.addAndGet(g.coerceAtLeast(0L))
             execSum.addAndGet(e.coerceAtLeast(0L))
             settleSum.addAndGet(s.coerceAtLeast(0L))
             hopCount.incrementAndGet()
+        }
+        GeminiLiveVoiceSession.onBenchPerceptMetrics = { dUs, oUs, tUs, hUs, pUs, wUs, oCnt, _ ->
+            domUsSum.addAndGet(dUs.toLong())
+            ocrUsSum.addAndGet(oUs.toLong())
+            telUsSum.addAndGet(tUs.toLong())
+            histUsSum.addAndGet(hUs.toLong())
+            packUsSum.addAndGet(pUs.toLong())
+            wireUsSum.addAndGet(wUs.toLong())
+            ocrFusedSum.addAndGet(oCnt.toLong())
         }
 
         Log.i(TAG, "BENCH RUN [$ordinal/$total] ${tc.id} -> \"${tc.prompt}\" (hotWS=$hotWs)")
@@ -550,6 +579,7 @@ object GeminiMultiTaskBench {
 
         val totalMs = (SystemClock.elapsedRealtime() - tStart).coerceAtLeast(1L)
         val endPkg = FastAccessibilityActuator.currentForegroundPackage()
+        GeminiLiveVoiceSession.onBenchPerceptMetrics = null
         GeminiLiveVoiceSession.onBenchLatency = null
         GeminiLiveVoiceSession.onBenchToolExecuted = null
         GeminiLiveVoiceSession.onBenchTurnComplete = null
@@ -621,7 +651,14 @@ object GeminiMultiTaskBench {
             hops = hopCount.get().toInt(),
             replayOk = replayOk,
             replayMs = replayMs,
-            replaySteps = replaySteps
+            replaySteps = replaySteps,
+            domUs = domUsSum.get(),
+            ocrUs = ocrUsSum.get(),
+            telUs = telUsSum.get(),
+            histUs = histUsSum.get(),
+            packUs = packUsSum.get(),
+            wireUs = wireUsSum.get(),
+            ocrFused = ocrFusedSum.get().toInt()
         )
     }
 }
