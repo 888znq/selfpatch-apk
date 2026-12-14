@@ -104,6 +104,10 @@ object GeminiLearnerService {
         }
     }
 
+    fun bindContext(ctx: Context) {
+        appCtxRef = ctx.applicationContext
+    }
+
     fun init(ctx: Context) {
         val appCtx = ctx.applicationContext
         appCtxRef = appCtx
@@ -409,7 +413,7 @@ object GeminiLearnerService {
             return
         }
 
-        init(appCtx)
+        bindContext(appCtx)
         TeachOverlayController.attach(appCtx)
         TeachOverlayController.setAutoDomVisible(false)
 
@@ -572,9 +576,9 @@ object GeminiLearnerService {
 
     fun preWarmHotStandby(ctx: Context) {
         val appCtx = ctx.applicationContext
+        bindContext(appCtx)
         val key = CommandRegistry.effectiveGeminiKey()
         if (key.isBlank() || !isOnline(appCtx)) return
-        FastAccessibilityActuator.warmHotDomAsync(force = true)
         GeminiLiveVoiceSession.preWarmStandby(appCtx, key)
     }
 

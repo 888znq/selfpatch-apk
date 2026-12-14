@@ -1,0 +1,107 @@
+﻿--------- beginning of main
+12-14 07:33:41.807  6547  7786 I GeminiLearner: PERCEPT[frame=#4] dom=140780us(25el) vis=3922B(0ms) tel=5us hist=85us pack=12060us(7272bytes) wire=8970us
+12-14 07:33:41.807  6547  7786 I GeminiLearner: LAT g=8 gemini=1027ms exec=182ms settle=528ms fg=com.google.android.gm
+12-14 07:33:41.810  6547  7786 I GeminiLearner: VIS-TX [3KB] hash=dcb94ced
+12-14 07:33:42.398  6547  6547 I FastVoice: ADB trigger received -> FULL 3-TEST SUITE
+12-14 07:33:42.399  6547  8072 I FastVoice: =================================================================
+12-14 07:33:42.399  6547  8072 I FastVoice: === FORCED EXECUTION 3-TEST SPEED BENCHMARK STARTING ===
+12-14 07:33:42.399  6547  8072 I FastVoice: =================================================================
+12-14 07:33:42.404  6547  8072 I FastVoice: [TEST 1/3] PASS | O(1) phrases=1778, cmds=56, avgLookup=25.73us (100x), engine=sys-offline(en-IN), recognizerAlive=true, shizukuReady=false
+12-14 07:33:42.404  6547  8072 I FastVoice: --- TEST 2/3: Continuous 0ms-Rearm Stream (single utterance cursor) ---
+12-14 07:33:42.406  6547  6547 I FastVoice: O(1) MATCH [573us] -> Flashlight ON (heard='flash on', stream kept live)
+12-14 07:33:42.431  6547  6580 I CommandRouter: 2-STEP [24ms] Flashlight ON -> ok=true [DIRECT] torch ON
+12-14 07:33:42.432  6547  6580 I FastVoice: HOT [q=302us match=573us exec=24ms total=26331us] Flashlight ON
+12-14 07:33:42.432  6547  8072 I FastVoice: [STEP 2.1] 'flash on' -> ok=true [DIRECT] Flashlight ON | match=573us queue=302us exec=24ms e2e=26.33ms cursor=2 (torch ON)
+12-14 07:33:42.613  6547  6547 I FastVoice: O(1) MATCH [216us] -> Flashlight OFF (heard='flash off', stream kept live)
+12-14 07:33:42.633  6547  6580 I CommandRouter: 2-STEP [19ms] Flashlight OFF -> ok=true [DIRECT] torch OFF
+12-14 07:33:42.633  6547  6580 I FastVoice: HOT [q=415us match=216us exec=19ms total=20046us] Flashlight OFF
+12-14 07:33:42.634  6547  8072 I FastVoice: [STEP 2.2] 'flash on flash off' -> ok=true [DIRECT] Flashlight OFF | match=216us queue=415us exec=19ms e2e=20.05ms cursor=4 (torch OFF)
+12-14 07:33:42.785  6547  6547 I FastVoice: O(1) MATCH [264us] -> Camera OPEN (heard='open camera', stream kept live)
+12-14 07:33:42.798  6547  6580 I CommandRouter: 2-STEP [12ms] Camera OPEN -> ok=true [DIRECT] opened Camera
+12-14 07:33:42.798  6547  6580 I FastVoice: HOT [q=516us match=264us exec=12ms total=13802us] Camera OPEN
+12-14 07:33:42.813  6547  8072 I FastVoice: [STEP 2.3] 'flash on flash off open camera' -> ok=true [DIRECT] Camera OPEN | match=264us queue=516us exec=12ms e2e=13.80ms cursor=6 (opened Camera)
+12-14 07:33:42.813  6547  8072 I FastVoice: [TEST 2/3] PASS | back-to-back 3/3 ok=true/true/true, cursor=2->4->6, rearmDelayMs=0, sameRecognizerInstance=true
+12-14 07:33:42.946  6547  7788 I GeminiLearner: LIVE TOOL +3059ms -> x({"g":8,"c":"T:11;I0:test run"})
+12-14 07:33:43.219  6547  7786 I CommandRouter: FAST-BATCH [1/2] Click(Subject) -> ok=true
+12-14 07:33:43.336  6547  8072 I FastVoice: --- TEST 3/3: 'open flash' Fallback + Privileged Toggles ---
+12-14 07:33:43.341  6547  6547 I FastVoice: O(1) MATCH [499us] -> Camera CLOSE (heard='close camera', stream kept live)
+12-14 07:33:43.506  6547  6580 I CommandRouter: 2-STEP [164ms] Camera CLOSE -> ok=true [A11Y+BG] closed Camera (home + bg kill)
+12-14 07:33:43.506  6547  6580 I FastVoice: HOT [q=366us match=499us exec=164ms total=166098us] Camera CLOSE
+12-14 07:33:43.508  6547  8072 I FastVoice: [STEP 3.1] 'close camera' -> ok=true [A11Y+BG] Camera CLOSE | match=499us queue=366us exec=164ms e2e=166.10ms cursor=2 (closed Camera (home + bg kill))
+12-14 07:33:44.159  6547  6547 I FastVoice: O(1) MATCH [403us] -> Flashlight ON (heard='open flash', stream kept live)
+12-14 07:33:44.195  6547  6580 I CommandRouter: 2-STEP [35ms] Flashlight ON -> ok=true [DIRECT] torch ON
+12-14 07:33:44.195  6547  6580 I FastVoice: HOT [q=232us match=403us exec=35ms total=36215us] Flashlight ON
+12-14 07:33:44.195  6547  8072 I FastVoice: [STEP 3.2] 'open flash' -> ok=true [DIRECT] Flashlight ON | match=403us queue=232us exec=35ms e2e=36.22ms cursor=2 (torch ON)
+12-14 07:33:44.364  6547  7788 I CommandRouter: FAST-BATCH [2/2] Type(test run) -> ok=false
+12-14 07:33:44.376  6547  6547 I FastVoice: O(1) MATCH [116us] -> Dark Mode ON (heard='dark mode on', stream kept live)
+12-14 07:33:44.378  6547  6580 I CommandRouter: 2-STEP [2ms] Dark Mode ON -> ok=true [SECURE] Dark Mode ON
+12-14 07:33:44.378  6547  6580 I FastVoice: HOT [q=145us match=116us exec=2ms total=2812us] Dark Mode ON
+12-14 07:33:44.379  6547  8072 I FastVoice: [STEP 3.3] 'dark mode on' -> ok=true [SECURE] Dark Mode ON | match=116us queue=145us exec=2ms e2e=2.81ms cursor=3 (Dark Mode ON)
+12-14 07:33:44.415  6547  7786 I GeminiLearner: PERCEPT[frame=#5] dom=5596us(22el) vis=15673B(18ms) tel=2us hist=23us pack=2498us(19056bytes) wire=1708us
+12-14 07:33:44.416  6547  7786 I GeminiLearner: LAT g=8 gemini=1300ms exec=1255ms settle=17ms fg=com.motorola.launcher3
+12-14 07:33:44.417  6547  7786 I GeminiLearner: VIS-TX [15KB] hash=6f28f659
+12-14 07:33:44.561  6547  6547 I FastVoice: O(1) MATCH [260us] -> Do Not Disturb ON (heard='do not disturb on', stream kept live)
+12-14 07:33:44.567  6547  6580 I CommandRouter: 2-STEP [5ms] Do Not Disturb ON -> ok=true [DIRECT] DND ON
+12-14 07:33:44.567  6547  6580 I FastVoice: HOT [q=966us match=260us exec=5ms total=6707us] Do Not Disturb ON
+12-14 07:33:44.568  6547  8072 I FastVoice: [STEP 3.4] 'do not disturb on' -> ok=true [DIRECT] Do Not Disturb ON | match=260us queue=966us exec=5ms e2e=6.71ms cursor=4 (DND ON)
+12-14 07:33:44.568  6547  8072 I FastVoice: [TEST 3/3] PASS | close camera=A11Y+BG(164ms), open flash=DIRECT(35ms), dark mode=SECURE(2ms), dnd=DIRECT(5ms)
+12-14 07:33:44.569  6547  8072 I FastVoice: =================================================================
+12-14 07:33:44.570  6547  8072 I FastVoice: === SUMMARY: 7/7 OK | avgMatch=333.0us | avgExec=37.3ms | avgE2E=38.86ms ===
+12-14 07:33:44.570  6547  8072 I FastVoice: =================================================================
+12-14 07:33:44.839  6547  6580 I CommandRouter: 2-STEP [17ms] Flashlight OFF -> ok=true [DIRECT] torch OFF
+12-14 07:33:44.842  6547  6580 I CommandRouter: 2-STEP [3ms] Do Not Disturb OFF -> ok=true [DIRECT] DND OFF
+12-14 07:33:44.842  6547  6580 I FastVoice: Restored post-test states (flash=OFF, dark=true, dnd=false)
+12-14 07:33:45.567  6547  7788 I GeminiLearner: LIVE TOOL +5681ms -> x({"g":8,"c":"O:com.google.android.gm"})
+12-14 07:33:45.653  6547  7788 I CommandRouter: FAST-BATCH [1/1] Open(com.google.android.gm) -> ok=true
+12-14 07:33:45.860  6547  7786 I GeminiLearner: HOP-WAIT com.google.android.gm window=true pre=com.motorola.launcher3 now=com.google.android.gm
+12-14 07:33:46.343  6547  7786 I GeminiLearner: PERCEPT[frame=#6] dom=154538us(80el) vis=22708B(0ms) tel=1us hist=115us pack=10943us(33848bytes) wire=6835us
+12-14 07:33:46.343  6547  7786 I GeminiLearner: LAT g=8 gemini=1158ms exec=79ms settle=514ms fg=com.google.android.gm
+12-14 07:33:46.344  6547  7786 I GeminiLearner: VIS-TX [22KB] hash=257ccf06
+12-14 07:33:47.312  6547  7788 I GeminiLearner: LIVE TOOL +7425ms -> x({"c":"T:21","g":8})
+12-14 07:33:47.513  6547  7788 I CommandRouter: FAST-BATCH [1/1] Click(Compose) -> ok=true
+12-14 07:33:48.928  6547  7788 I GeminiLearner: PERCEPT[frame=#7] dom=465258us(45el) vis=16238B(0ms) tel=3us hist=36us pack=11541us(22520bytes) wire=4098us
+12-14 07:33:48.928  6547  7788 I GeminiLearner: LAT g=8 gemini=993ms exec=176ms settle=933ms fg=com.google.android.gm
+12-14 07:33:48.930  6547  7788 I GeminiLearner: VIS-TX [15KB] hash=d4b52d6c
+12-14 07:33:49.503  6547  6547 I FastVoice: ADB trigger received -> flash
+12-14 07:33:49.504  6547  8072 I FastVoice: === FORCED SINGLE COMMAND: 'flash' ===
+12-14 07:33:49.506  6547  8072 I FastVoice: [SINGLE] 'flash' -> ok=false [NO_MATCH] - - | match=1091us queue=0us exec=0ms e2e=1.09ms (no phrase match)
+12-14 07:33:49.828  6547  7774 I HotCache: Hot-injected 'open gmail tap compose and type subject test run' (1 phrases, 0 vecs) -> Macro(2): Open(com.google.android.gm) -> Click(Compose)
+12-14 07:33:49.831  6547  6547 I FastVoice: ENGINE MODE check: commands=6 withVectors=0 totalVecs=0 noiseVecs=0 enabledWithVecs=0 cnnRunning=false names=
+12-14 07:33:49.840  6547  6581 I CommandRouter: Auto-fetched 56 two-step commands (18 ON/OFF, 35 apps)
+12-14 07:33:49.844  6547  6581 I CommandRouter: Compiled O(1) voice table: 1778 2-step + 6 multi-step + 0 templates (56 items, 6 saved)
+12-14 07:33:49.855  6547  7774 I CommandRouter: Auto-fetched 56 two-step commands (18 ON/OFF, 35 apps)
+12-14 07:33:49.859  6547  7774 I CommandRouter: Compiled O(1) voice table: 1778 2-step + 6 multi-step + 0 templates (56 items, 6 saved)
+12-14 07:33:49.859  6547  7774 I GeminiLearner: Saved 'open gmail tap compose and type subject test run' (2 steps, 1 phrase(s))
+12-14 07:33:49.859  6547  7774 I GeminiLearner: HOT-STANDBY RETAINED (models/gemini-4-live) ΓÇö 0ms ready for next IR packet
+12-14 07:33:49.860  6547  7774 I GeminiLearner: BENCH SAVE_OK T03_GMAIL_COMPOSE -> 'open gmail tap compose and type subject test run' (5 steps) in 45ms
+12-14 07:33:50.020  6547  6547 I FastVoice: ADB trigger received -> flash
+12-14 07:33:50.020  6547  8072 I FastVoice: === FORCED SINGLE COMMAND: 'flash' ===
+12-14 07:33:50.034  6547  8072 I FastVoice: [SINGLE] 'flash' -> ok=false [NO_MATCH] - - | match=1199us queue=0us exec=0ms e2e=1.20ms (no phrase match)
+12-14 07:33:50.081  6547  7786 I GeminiLearner: LIVE TOOL +10195ms -> x({"g":8,"c":"T:18;I0:test run;N"})
+12-14 07:33:50.082  6547  7786 I GeminiLearner: STALE x(T:18;I0:test run) g=8 cur=9 active=false -> dropped
+12-14 07:33:50.374  6547  7774 I CommandRouter: FAST-BATCH [1/2] Open(com.google.android.gm) -> ok=true
+12-14 07:33:50.567  6547  6547 I FastVoice: ADB trigger received -> volume
+12-14 07:33:50.570  6547  8072 I FastVoice: === FORCED SINGLE COMMAND: 'volume' ===
+12-14 07:33:50.604  6547  8072 I FastVoice: [SINGLE] 'volume' -> ok=false [NO_MATCH] - - | match=436us queue=0us exec=0ms e2e=0.44ms (no phrase match)
+12-14 07:33:50.750  6547  7772 I CommandRouter: FAST-BATCH [2/2] Click(Compose) -> ok=true
+12-14 07:33:50.776  6547  7772 I HotCache: BENCH REPLAY T03_GMAIL_COMPOSE ok=true steps=2/2 in 438ms (local only, 0 gemini calls) fg=com.google.android.gm
+12-14 07:33:50.777  6547  7772 I GeminiLearner: BENCH [3/20] T03_GMAIL_COMPOSE | hotWS=true ttftTool=434ms total=10941ms calls=5 stepsOk=5 saved=true saveMs=45ms timeout=false endPkg=com.google.android.gm ops=[O:com.google.android.gm | T:21 | T:11;I0:test run | O:com.google.android.gm | T:21]
+12-14 07:33:50.778  6547  7772 I GeminiLearner: PERF T03_GMAIL_COMPOSE: hops=4 steps=5 gemini=4478ms exec=1692ms settle=1992ms benchOverhead=2779ms total=10941ms geminiShare=54% execPerStep=338ms exec=SLOW | hotReplay=438ms/2steps perStep=219ms replay=BARE-METAL (0 gemini calls)
+12-14 07:33:50.988  6547  6664 I GeminiLearner: TURN-LAT total=11102ms settle=1992ms net=9110ms
+12-14 07:33:51.042  6547  6547 I FastVoice: ADB trigger received -> volume
+12-14 07:33:51.044  6547  8072 I FastVoice: === FORCED SINGLE COMMAND: 'volume' ===
+12-14 07:33:51.046  6547  8072 I FastVoice: [SINGLE] 'volume' -> ok=false [NO_MATCH] - - | match=400us queue=0us exec=0ms e2e=0.40ms (no phrase match)
+12-14 07:33:51.509  6547  6547 I FastVoice: ADB trigger received -> go
+12-14 07:33:51.509  6547  8072 I FastVoice: === FORCED SINGLE COMMAND: 'go' ===
+12-14 07:33:51.511  6547  8072 I FastVoice: [SINGLE] 'go' -> ok=false [NO_MATCH] - - | match=576us queue=0us exec=0ms e2e=0.58ms (no phrase match)
+12-14 07:33:52.618  6547  7772 I GeminiLearner: BENCH RUN [4/20] T04_BRAVE_GITHUB -> "open brave open a new tab and go to github.com" (hotWS=true)
+12-14 07:33:52.621  6547  7772 I GeminiLearner: HOT-CACHE WS HIT [0ms connect, no-mic-handoff=true] -> 'open brave open a new tab and go to github com' on models/gemini-4-live
+12-14 07:33:52.710  6547  7786 I GeminiLearner: PERCEPT[frame=#8] dom=49us(22el) vis=16202B(60ms) tel=2us hist=70us pack=8924us(18944bytes) wire=7418us
+12-14 07:33:52.716  6547  7786 I GeminiLearner: VIS-TX [15KB] hash=6f28f659
+12-14 07:33:52.717  6547  7786 I GeminiLearner: IR-TX [1778c] -> open brave open a new tab and go to github com
+12-14 07:33:54.072  6547  7788 I GeminiLearner: LIVE TOOL +1361ms -> x({"g":11,"c":"O:com.motorola.camera3"})
+12-14 07:33:54.121  6547  7788 I CommandRouter: FAST-BATCH [1/1] Open(com.motorola.camera3) -> ok=true
+12-14 07:33:54.294  6547  7788 I GeminiLearner: HOP-WAIT com.motorola.camera3 window=true pre=com.motorola.launcher3 now=com.motorola.camera3
+12-14 07:33:54.764  6547  7788 I GeminiLearner: PERCEPT[frame=#9] dom=57us(5el) vis=2335B(0ms) tel=2us hist=69us pack=3238us(3528bytes) wire=2346us
+12-14 07:33:54.764  6547  7788 I GeminiLearner: LAT g=11 gemini=1361ms exec=44ms settle=627ms fg=com.motorola.camera3
+12-14 07:33:54.766  6547  7788 I GeminiLearner: VIS-TX [2KB] hash=5624cbe4

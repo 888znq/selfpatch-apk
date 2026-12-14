@@ -71,7 +71,11 @@ object WorkflowDisambiguator {
      * Queries PackageManager directly for all launchable apps and keeps duplicate-named apps
      * (e.g., 3 apps all named "Calculator") as distinct entries so Gemini can disambiguate them.
      */
-    fun listInstalledLauncherApps(ctx: Context, limit: Int = 180): String {
+    fun listInstalledLauncherApps(ctx: Context, limit: Int = 180, forceRefresh: Boolean = false): String {
+        val now = SystemClock.elapsedRealtime()
+        if (!forceRefresh && cachedLauncherApps.isNotEmpty() && (now - cachedLauncherAppsAtMs) < 300_000L) {
+            return cachedLauncherApps
+        }
         val pm = ctx.packageManager
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val activities = runCatching {
@@ -111,7 +115,10 @@ object WorkflowDisambiguator {
             sb.append(displayLabel).append('=').append(pkg)
             added++
         }
-        return sb.toString()
+        val built = sb.toString()
+        cachedLauncherApps = built
+        cachedLauncherAppsAtMs = now
+        return built
     }
 
     private val AMBIG_STOPWORDS = setOf(
@@ -121,9 +128,13 @@ object WorkflowDisambiguator {
         "studio", "helper", "mini", "beta", "offline", "online", "india", "indian"
     )
 
+    @Volatile private var cachedLauncherApps: String = ""
+    @Volatile private var cachedLauncherAppsAtMs: Long = 0L
     @Volatile private var cachedAmbigGroupsLine: String = ""
     @Volatile private var cachedAmbigGroupsAtMs: Long = 0L
+    @Volatile private var cachedHasMultipleBrowsers: Boolean? = null
     @Volatile private var lastLauncherSignature: Int = 0
+    @Volatile private var lastSigCheckAtMs: Long = 0L
 
     private fun computeLauncherSignature(ctx: Context): Int {
         val pm = ctx.packageManager
@@ -144,6 +155,9 @@ object WorkflowDisambiguator {
      * Detects newly installed or uninstalled launchable apps so standby WS and AMBIG_GROUPS refresh automatically.
      */
     fun refreshIfAppsChanged(ctx: Context): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (lastLauncherSignature != 0 && (now - lastSigCheckAtMs) < 60_000L) return false
+        lastSigCheckAtMs = now
         val sig = computeLauncherSignature(ctx)
         if (lastLauncherSignature == 0) {
             lastLauncherSignature = sig
@@ -151,12 +165,21 @@ object WorkflowDisambiguator {
         }
         if (sig != lastLauncherSignature) {
             lastLauncherSignature = sig
+            cachedLauncherAppsAtMs = 0L
             cachedAmbigGroupsAtMs = 0L
+            cachedHasMultipleBrowsers = null
             getAmbiguousAppGroupsWire(ctx, forceRefresh = true)
             Log.i(TAG, "DISAMBIG app inventory changed -> invalidated cached AMBIG_GROUPS")
             return true
         }
         return false
+    }
+
+    fun warmCache(ctx: Context) {
+        val app = ctx.applicationContext
+        hasMultipleBrowsers(app)
+        listInstalledLauncherApps(app, limit = 180, forceRefresh = false)
+        getAmbiguousAppGroupsWire(app, forceRefresh = false)
     }
 
     private fun stemGroupToken(tok: String): String {
@@ -173,7 +196,7 @@ object WorkflowDisambiguator {
      */
     fun getAmbiguousAppGroupsWire(ctx: Context, forceRefresh: Boolean = false): String {
         val now = SystemClock.elapsedRealtime()
-        if (!forceRefresh && cachedAmbigGroupsAtMs > 0L && (now - cachedAmbigGroupsAtMs) < 30_000L) {
+        if (!forceRefresh && cachedAmbigGroupsAtMs > 0L && (now - cachedAmbigGroupsAtMs) < 300_000L) {
             return cachedAmbigGroupsLine
         }
         val pm = ctx.packageManager
@@ -230,6 +253,7 @@ object WorkflowDisambiguator {
                     .filter { it.isNotEmpty() && it != ctx.packageName && pkgToRawLabel.containsKey(it) }
                     .distinct()
             }.getOrNull().orEmpty()
+            if (groupKey == "browser") cachedHasMultipleBrowsers = matches.size >= 2
             if (matches.size >= 2) {
                 groups.getOrPut(groupKey) { LinkedHashSet() }.addAll(matches.take(5))
             }
@@ -296,7 +320,17 @@ object WorkflowDisambiguator {
         "samsung internet", "via", "kiwi", "uc browser", "tor", "vivaldi", "browser"
     )
 
+    fun hasMultipleBrowsersCached(ctx: Context): Boolean {
+        cachedHasMultipleBrowsers?.let { return it }
+        val fromRegistry = CommandRegistry.installedAppLabels.entries.count { (label, pkg) ->
+            val low = "$label $pkg".lowercase(Locale.US)
+            KNOWN_BROWSER_HINTS.any { low.contains(it) }
+        }
+        return fromRegistry >= 2
+    }
+
     fun hasMultipleBrowsers(ctx: Context): Boolean {
+        cachedHasMultipleBrowsers?.let { return it }
         val fromPm = runCatching {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
             ctx.packageManager.queryIntentActivities(intent, PackageManager.MATCH_ALL)
@@ -304,12 +338,17 @@ object WorkflowDisambiguator {
                 .distinct()
                 .size
         }.getOrDefault(0)
-        if (fromPm >= 2) return true
-        val fromRegistry = CommandRegistry.installedAppLabels.entries.count { (label, pkg) ->
-            val low = "$label $pkg".lowercase(Locale.US)
-            KNOWN_BROWSER_HINTS.any { low.contains(it) }
+        val result = if (fromPm >= 2) {
+            true
+        } else {
+            val fromRegistry = CommandRegistry.installedAppLabels.entries.count { (label, pkg) ->
+                val low = "$label $pkg".lowercase(Locale.US)
+                KNOWN_BROWSER_HINTS.any { low.contains(it) }
+            }
+            fromRegistry >= 2
         }
-        return fromRegistry >= 2
+        cachedHasMultipleBrowsers = result
+        return result
     }
 
     private val PREF_OVERRIDE_RE = Regex(

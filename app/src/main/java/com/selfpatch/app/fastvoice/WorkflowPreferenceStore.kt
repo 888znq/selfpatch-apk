@@ -85,6 +85,9 @@ object WorkflowPreferenceStore {
 
     @Volatile private var appCtx: Context? = null
     @Volatile private var cachedWireLine: String = ""
+    @Volatile private var localTaughtMap: Map<String, CommandRecord> = emptyMap()
+    @Volatile private var localTaughtTemplates: List<OpcodeIrEngine.CompiledTemplate> = emptyList()
+    private val volatileTapOpRe = Regex("(^|[;>])\\s*T:\\d+", RegexOption.IGNORE_CASE)
 
     fun sanitizeIntentKey(raw: String): String {
         val sb = StringBuilder(32)
@@ -105,13 +108,32 @@ object WorkflowPreferenceStore {
         return if (trimmed.isNotEmpty()) "TAUGHT_${kotlin.math.abs(trimmed.hashCode())}" else ""
     }
 
-    fun initAndSyncAsync(ctx: Context) {
+    fun initLocalOnly(ctx: Context) {
         val app = ctx.applicationContext
         appCtx = app
         if (localLoaded.compareAndSet(false, true)) {
             loadLocalFile(app)
         }
+    }
+
+    fun initAndSyncAsync(ctx: Context) {
+        val app = ctx.applicationContext
+        initLocalOnly(app)
         ioExec.execute { syncFromFirebase(app) }
+    }
+
+    fun matchLocalTaughtO1(rawIndic: String, asciiSeg: String): CommandRecord? {
+        val map = localTaughtMap
+        if (map.isEmpty()) return null
+        if (rawIndic.isNotEmpty()) map[rawIndic]?.let { return it }
+        if (asciiSeg.isNotEmpty()) map[asciiSeg]?.let { return it }
+        return null
+    }
+
+    fun matchLocalTaughtTemplateO1(words: List<String>): OpcodeIrEngine.TemplateMatch? {
+        val tpls = localTaughtTemplates
+        if (tpls.isEmpty() || words.size < 2) return null
+        return OpcodeIrEngine.matchTemplates(tpls, words, 0)
     }
 
     fun get(intent: String): WorkflowPref? {
@@ -124,15 +146,9 @@ object WorkflowPreferenceStore {
         get(intent)?.targetPkg.orEmpty()
 
     /**
-     * Preserves the intentional Brave YouTube reference workflow for PLAY_SONG unless the user
-     * explicitly saved a different target app/method in WorkflowPreferenceStore.
+     * Hardcoded Brave YouTube workflow is always authoritative for PLAY_SONG.
      */
-    fun isBraveYoutubeSongPref(): Boolean {
-        val pref = get("PLAY_SONG") ?: return true
-        return pref.targetPkg.equals("com.brave.browser", ignoreCase = true) ||
-            pref.method.equals("BRAVE_YT_PLAY", ignoreCase = true) ||
-            pref.opcodeTemplate.contains("brave youtube", ignoreCase = true)
-    }
+    fun isBraveYoutubeSongPref(): Boolean = true
 
     fun snapshotAll(): Map<String, WorkflowPref> = HashMap(cache)
 
@@ -172,6 +188,8 @@ object WorkflowPreferenceStore {
     private fun rebuildWireLine() {
         if (cache.isEmpty()) {
             cachedWireLine = ""
+            localTaughtMap = emptyMap()
+            localTaughtTemplates = emptyList()
             return
         }
         val entries = cache.values.sortedBy { it.intent }
@@ -190,6 +208,51 @@ object WorkflowPreferenceStore {
             }
         }
         cachedWireLine = sb.toString()
+        rebuildLocalTaughtIndex(entries)
+    }
+
+    private fun rebuildLocalTaughtIndex(entries: List<WorkflowPref>) {
+        val nextMap = HashMap<String, CommandRecord>(entries.size * 2)
+        val nextTpls = ArrayList<OpcodeIrEngine.CompiledTemplate>()
+        for (p in entries) {
+            if (p.intent == "PLAY_SONG") continue
+            val trig = p.triggerPhrase.trim()
+            val rawTpl = p.opcodeTemplate.trim()
+            if (trig.length < 3 || rawTpl.isEmpty()) continue
+            if (TwoStepVoiceMatcher.normalizeSpoken(trig).startsWith("play ")) continue
+            if (rawTpl.contains('{') || rawTpl.contains('}')) continue
+            if (volatileTapOpRe.containsMatchIn(rawTpl)) continue
+            val parsed = OpcodeIrEngine.parseOpcodeProgram(rawTpl)
+            if (parsed.isNoop || parsed.badTokens > 0 || parsed.steps.isEmpty()) continue
+
+            val rec = CommandRecord(
+                triggerName = trig,
+                voiceVectors = emptyList(),
+                preWarmedAction = ActionSpec.RecordedMacroAction(parsed.steps),
+                enabled = true
+            )
+            val indicKey = WorkflowDisambiguator.normalizePreserveIndic(trig)
+            if (indicKey.length >= 3) nextMap.putIfAbsent(indicKey, rec)
+            val asciiKey = TwoStepVoiceMatcher.normalizeSpoken(trig)
+            if (asciiKey.length >= 3) nextMap.putIfAbsent(asciiKey, rec)
+
+            val generalized = OpcodeIrEngine.autoGeneralizeOnSave(trig, parsed.steps)
+            if (generalized != null) {
+                val (tplPhrase, tplSteps) = generalized
+                val tplRec = CommandRecord(
+                    triggerName = tplPhrase,
+                    voiceVectors = emptyList(),
+                    preWarmedAction = ActionSpec.RecordedMacroAction(tplSteps),
+                    enabled = true
+                )
+                OpcodeIrEngine.compileTemplate(tplRec, tplPhrase)?.let(nextTpls::add)
+            }
+        }
+        localTaughtMap = nextMap
+        localTaughtTemplates = nextTpls
+        if (nextMap.isNotEmpty() || nextTpls.isNotEmpty()) {
+            Log.i(TAG, "HOT-TAUGHT compiled ${nextMap.size} O(1) key(s) + ${nextTpls.size} template(s) for 0ms local replay")
+        }
     }
 
     private fun loadLocalFile(ctx: Context) {

@@ -487,33 +487,6 @@ object CommandRouter {
         val enc = Uri.encode(q)
 
         if (app == "song" || app == "music" || app == "play_song") {
-            if (WorkflowPreferenceStore.isBraveYoutubeSongPref()) {
-                return playYoutubeInBrave(ctx, q)
-            }
-            val songPkg = WorkflowPreferenceStore.preferredPackageFor("PLAY_SONG")
-            if (songPkg.isNotEmpty()) {
-                val mediaUri = when {
-                    songPkg.contains("spotify", true) -> "https://open.spotify.com/search/$enc"
-                    songPkg.contains("youtube.music", true) -> "https://music.youtube.com/search?q=$enc"
-                    songPkg.contains("youtube", true) -> "https://www.youtube.com/results?search_query=$enc"
-                    else -> ""
-                }
-                if (mediaUri.isNotEmpty()) {
-                    val targeted = Intent(Intent.ACTION_VIEW, Uri.parse(mediaUri))
-                        .setPackage(songPkg)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    if (runCatching { ctx.startActivity(targeted); true }.getOrDefault(false)) {
-                        return "song_pref:$songPkg:$q"
-                    }
-                }
-                val playIntent = Intent(android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
-                    .setPackage(songPkg)
-                    .putExtra(android.app.SearchManager.QUERY, q)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                if (runCatching { ctx.startActivity(playIntent); true }.getOrDefault(false)) {
-                    return "song_pref:$songPkg:$q"
-                }
-            }
             return playYoutubeInBrave(ctx, q)
         }
 

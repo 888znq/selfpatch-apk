@@ -9,10 +9,10 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.selfpatch.app.MyAccessibilityService
-import com.selfpatch.app.automation.AutomationSessionManager
 import com.selfpatch.app.automation.UiStateIndexer
 import com.selfpatch.app.context.fb.UiFlags
 import com.selfpatch.app.fastvoice.FastAccessibilityActuator
+import kotlinx.coroutines.delay
 import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -20,15 +20,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * LAYER 1: Event-Driven Zero-Copy UI DOM Tree & Semantic Structural Graph.
- * Continuously coalesces Accessibility events on a pinned URGENT_DISPLAY thread so
- * multi-window z-ordered, occlusion-filtered semantic DOM state is already hot in RAM.
+ * LAYER 1: Always-Hot Event-Driven UI DOM Tree & Semantic Structural Graph.
+ * Continuously coalesces Accessibility events on a background thread so multi-window
+ * semantic DOM + visual screenshot state stay pre-warmed in RAM without stalling local audio.
  */
 object LiveDomIndex {
 
     private const val SELF_PKG = "com.selfpatch.app"
     private const val SYSTEMUI_PKG = "com.android.systemui"
-    private const val EVENT_COALESCE_MS = 22L
+    private const val EVENT_COALESCE_MS = 45L
+    private const val CONTENT_COALESCE_MS = 180L
+    private const val CLEAN_CACHE_TTL_MS = 15_000L
 
     data class RichDomNode(
         val id: Int,
@@ -106,10 +108,10 @@ object LiveDomIndex {
 
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread({
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT)
             r.run()
         }, "LiveDomIndex").apply {
-            priority = Thread.MAX_PRIORITY
+            priority = Thread.NORM_PRIORITY
             isDaemon = true
         }
     }
@@ -119,15 +121,21 @@ object LiveDomIndex {
     // Per-package dynamic Hot-Cache DOM map: every opened app's clickable tree stays pre-indexed in RAM.
     private val pkgHotCache = ConcurrentHashMap<String, RichDomSnapshot>()
     private val scrapeScheduled = AtomicBoolean(false)
+    private val trailingDirty = AtomicBoolean(false)
+    private val highPriDirty = AtomicBoolean(false)
     @Volatile private var lastScheduleMs = 0L
+    @Volatile private var lastUiMutationMs = 0L
 
-    fun onServiceConnected(@Suppress("UNUSED_PARAMETER") svc: AccessibilityService) {
-        // Task-scoped: stay zero-overhead IDLE until AutomationSessionManager arms a session
+    fun onServiceConnected(svc: AccessibilityService) {
+        scheduleScrape(svc, force = true)
     }
 
     fun onServiceDisconnected() {
         snapshotRef.set(null)
         activeFusedRef.set(emptyList())
+        trailingDirty.set(false)
+        highPriDirty.set(false)
+        lastUiMutationMs = 0L
     }
 
     fun getPackageHotSnapshot(pkg: String): RichDomSnapshot? =
@@ -136,46 +144,81 @@ object LiveDomIndex {
     fun cachedPackageCount(): Int = pkgHotCache.size
 
     fun onAccessibilityEvent(svc: AccessibilityService, event: AccessibilityEvent?) {
-        if (event == null || !AutomationSessionManager.isArmed()) return
+        if (event == null || FastAccessibilityActuator.isBatchRunning || !DeviceTelemetryStore.screenInteractive) return
+        val pkg = event.packageName?.toString().orEmpty()
         val type = event.eventType
-        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+        if (pkg == SELF_PKG && type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val highPri = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             type == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
             type == AccessibilityEvent.TYPE_VIEW_FOCUSED
-        ) {
-            scheduleScrape(svc, force = true)
-        } else {
-            scheduleScrape(svc, force = false)
-        }
+        lastUiMutationMs = SystemClock.elapsedRealtime()
+        if (highPri) highPriDirty.set(true)
+        scheduleScrape(svc, force = highPri)
     }
 
     fun scheduleScrape(svc: AccessibilityService, force: Boolean = false) {
+        if (!scrapeScheduled.compareAndSet(false, true)) {
+            trailingDirty.set(true)
+            return
+        }
         val now = SystemClock.elapsedRealtime()
-        if (!force && now - lastScheduleMs < EVENT_COALESCE_MS) return
-        if (!scrapeScheduled.compareAndSet(false, true)) return
-        lastScheduleMs = now
+        val minGap = if (force) EVENT_COALESCE_MS else CONTENT_COALESCE_MS
+        val waitMs = (minGap - (now - lastScheduleMs)).coerceAtLeast(0L)
         worker.execute {
             try {
-                val snap = scrapeNow(svc, maxElements = 110)
-                DeviceTelemetryStore.updateFromDom(snap)
+                if (waitMs > 0L) SystemClock.sleep(waitMs)
+                var passes = 0
+                while (true) {
+                    trailingDirty.set(false)
+                    lastScheduleMs = SystemClock.elapsedRealtime()
+                    val snap = scrapeNow(svc, maxElements = 150)
+                    DeviceTelemetryStore.updateFromDom(snap)
+                    if (snap.nodes.isNotEmpty() && snap.activePkg != SELF_PKG && snap.activePkg != "offline") {
+                        HardwareFrameGrabber.refreshHotFrameAsync(snap.domHash64, snap.activePkg, force = false)
+                    }
+                    passes++
+                    if (passes >= 3 || !trailingDirty.get()) break
+                    SystemClock.sleep(EVENT_COALESCE_MS)
+                }
             } finally {
                 scrapeScheduled.set(false)
             }
         }
     }
 
-    fun getHotSnapshot(maxAgeMs: Long = 650L, maxElements: Int = 110, forceFresh: Boolean = false): RichDomSnapshot {
+    fun getHotSnapshot(maxAgeMs: Long = 1200L, maxElements: Int = 150, forceFresh: Boolean = false): RichDomSnapshot {
         val svc = MyAccessibilityService.instance
         val cached = snapshotRef.get()
-        if (!forceFresh && cached != null) {
+        if (!forceFresh && cached != null && cached.nodes.isNotEmpty()) {
             val age = SystemClock.elapsedRealtime() - cached.capturedAtMs
             val livePkg = MyAccessibilityService.lastPackage
-            if (age in 0L..maxAgeMs && cached.nodes.isNotEmpty() &&
-                (livePkg.isEmpty() || livePkg == "(none)" || livePkg == SYSTEMUI_PKG || livePkg == cached.activePkg)
-            ) {
-                return cached
+            val pkgMatches = livePkg.isEmpty() || livePkg == "(none)" || livePkg == SYSTEMUI_PKG || livePkg == cached.activePkg
+            if (pkgMatches && !highPriDirty.get()) {
+                val uiClean = lastUiMutationMs <= cached.capturedAtMs && !trailingDirty.get()
+                val effectiveMaxAge = if (uiClean) maxOf(maxAgeMs, CLEAN_CACHE_TTL_MS) else maxAgeMs
+                if (age in 0L..effectiveMaxAge) {
+                    return cached
+                }
             }
         }
         return if (svc != null) scrapeNow(svc, maxElements) else (cached ?: emptySnapshot())
+    }
+
+    suspend fun awaitDomChanged(
+        hashBefore: Long,
+        maxMs: Long = 140L,
+        minElements: Int = 4,
+        maxElements: Int = 150
+    ): RichDomSnapshot {
+        val svc = MyAccessibilityService.instance ?: return (snapshotRef.get() ?: emptySnapshot())
+        val deadline = SystemClock.elapsedRealtime() + maxMs.coerceAtLeast(10L)
+        var latest = scrapeNow(svc, maxElements = maxElements)
+        while (true) {
+            if (latest.domHash64 != hashBefore && latest.nodes.size >= minElements) return latest
+            if (SystemClock.elapsedRealtime() >= deadline) return latest
+            delay(10L)
+            latest = scrapeNow(svc, maxElements = maxElements)
+        }
     }
 
     fun currentDomHash64(): Long = snapshotRef.get()?.domHash64 ?: 0L
@@ -202,6 +245,7 @@ object LiveDomIndex {
     }
 
     fun scrapeNow(svc: AccessibilityService, maxElements: Int = 110): RichDomSnapshot {
+        highPriDirty.set(false)
         val t0 = SystemClock.elapsedRealtimeNanos()
         val dm = svc.resources.displayMetrics
         val screenW = dm.widthPixels.coerceAtLeast(1)
@@ -449,9 +493,9 @@ object LiveDomIndex {
                         fullViewId = fullVid,
                         cls = simpleCls,
                         pkg = nodePkg.ifBlank { activePkg },
-                        text = txt.take(64),
-                        desc = desc.take(52),
-                        hint = hint.take(40),
+                        text = txt.take(96),
+                        desc = desc.take(72),
+                        hint = hint.take(48),
                         stateDesc = stateDesc.take(32),
                         targetUrl = targetUrl.take(96),
                         paneTitle = paneTitle.take(36),
@@ -493,7 +537,7 @@ object LiveDomIndex {
                     .thenBy { it.top / 24 }
                     .thenBy { it.left }
             )
-            .take(maxElements.coerceIn(64, 220))
+            .take(maxElements.coerceIn(64, 240))
 
         val idRemap = HashMap<Int, Int>(topRaw.size * 2)
         for (i in topRaw.indices) {
@@ -524,6 +568,7 @@ object LiveDomIndex {
             selEnd = selEnd
         )
         snapshotRef.set(snap)
+        FastAccessibilityActuator.syncFromLiveDom(snap)
         if (activePkg.isNotBlank() && activePkg != "offline" && activePkg != SELF_PKG && activePkg != SYSTEMUI_PKG && ranked.isNotEmpty()) {
             pkgHotCache[activePkg] = snap
         }

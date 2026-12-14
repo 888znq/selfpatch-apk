@@ -108,12 +108,12 @@ class FastVoiceService : Service() {
             activeInstance?.applyVoiceMode()
         }
 
-        fun pauseForLiveSession() {
-            activeInstance?.setLiveMicPaused(true)
+        fun pauseForLiveSession(hardReleaseMic: Boolean = GeminiLiveVoiceSession.ownsAudioMic()) {
+            activeInstance?.setLiveMicPaused(true, hardReleaseMic)
         }
 
         fun resumeFromLiveSession() {
-            activeInstance?.setLiveMicPaused(false)
+            activeInstance?.setLiveMicPaused(false, hardReleaseMic = false)
         }
 
         fun enterMediaHoldFromExternal(reason: String) {
@@ -409,8 +409,8 @@ class FastVoiceService : Service() {
                 }
             }
             CommandRegistry.init(this)
-            WorkflowPreferenceStore.initAndSyncAsync(applicationContext)
-            GeminiLearnerService.init(this)
+            WorkflowPreferenceStore.initLocalOnly(applicationContext)
+            GeminiLearnerService.bindContext(applicationContext)
             if (voiceIndex.items.isEmpty()) reloadIndex()
             mainHandler.post {
                 TeachOverlayController.attach(applicationContext)
@@ -421,8 +421,15 @@ class FastVoiceService : Service() {
                 Log.i(TAG, "Persistent Shizuku pre-warm -> $warmed")
             }
             silenceRecognitionProvidersViaShizuku()
-            GeminiLearnerService.preWarmHotStandby(applicationContext)
             SongWordListener.prepare(applicationContext)
+            // Defer cloud sync & Gemini standby warm until bare-metal local mic is armed
+            WorkflowPreferenceStore.initAndSyncAsync(applicationContext)
+            WorkflowDisambiguator.warmCache(applicationContext)
+            mainHandler.postDelayed({
+                if (!destroyed && isRunning) {
+                    warmPool.execute { GeminiLearnerService.preWarmHotStandby(applicationContext) }
+                }
+            }, 1500L)
         }
 
         val notif = buildSilentNotification()
@@ -546,7 +553,7 @@ class FastVoiceService : Service() {
         lastGuidedPartialNorm = ""
     }
 
-    private fun setLiveMicPaused(paused: Boolean) {
+    private fun setLiveMicPaused(paused: Boolean, hardReleaseMic: Boolean = false) {
         mainHandler.post {
             if (destroyed) return@post
             liveMicPaused = paused
@@ -558,18 +565,26 @@ class FastVoiceService : Service() {
                 listeningNow = false
                 consumedWordCount = 0
                 lastConsumedTwoStep = null
-                cnn?.stop()
-                destroyRecognizer(keepSilence = false)
+                if (hardReleaseMic) {
+                    cnn?.stop()
+                    destroyRecognizer(keepSilence = false)
+                } else {
+                    // Keep Soda warm & SR silence intact during brief Gemini audio prompts
+                    runCatching { recognizer?.cancel() }
+                }
                 engineLabel = if (GeminiLiveVoiceSession.isActive) "gemini-4-live" else "gemini-teach"
-                Log.i(TAG, "Local mic paused -> Gemini Teach owns audio")
+                Log.i(TAG, "Local mic paused (hard=$hardReleaseMic) -> Gemini audio active")
                 notifyUi(force = true)
             } else {
-                warmPool.execute { reloadIndex() }
                 if (isRunning) {
                     engineLabel = currentProfile().label
-                    Log.i(TAG, "Gemini Teach yielded mic -> resuming bare-metal local mic")
-                    applyEngineMode()
-                    if (cnn?.isRunning != true) scheduleRestart(120L)
+                    Log.i(TAG, "Gemini yielded audio -> resuming bare-metal local mic")
+                    if (recognizer != null && cnn?.isRunning != true) {
+                        scheduleRestart(15L)
+                    } else {
+                        applyEngineMode()
+                        if (cnn?.isRunning != true) scheduleRestart(60L)
+                    }
                     notifyUi(force = true)
                 }
             }
@@ -1201,7 +1216,7 @@ class FastVoiceService : Service() {
             if (rawIndic.length < 2) return
             if (isPartial && rawIndic == lastUnmatchedPartialNorm && unmatchedStableRunnable != null) return
             cancelUnmatchedFastTrigger()
-            val replyWaitMs = if (!isPartial) 0L else 650L
+            val replyWaitMs = if (!isPartial) 0L else 450L
             val replyRunnable = Runnable {
                 unmatchedStableRunnable = null
                 if (destroyed || !isRunning || liveMicPaused || !WorkflowDisambiguator.isAwaitingReply()) return@Runnable
@@ -1233,8 +1248,8 @@ class FastVoiceService : Service() {
             cancelUnmatchedFastTrigger()
             val teachWaitMs = when {
                 !isPartial -> 0L
-                WorkflowDisambiguator.isIncompletePartial(rawIndic) -> 1400L
-                else -> 1050L
+                WorkflowDisambiguator.isIncompletePartial(rawIndic) -> 950L
+                else -> 550L
             }
             val teachRunnable = Runnable {
                 unmatchedStableRunnable = null
@@ -1280,8 +1295,8 @@ class FastVoiceService : Service() {
             cancelUnmatchedFastTrigger()
             val chatWaitMs = when {
                 !isPartial -> 0L
-                WorkflowDisambiguator.isIncompletePartial(rawIndic) -> 1350L
-                else -> 950L
+                WorkflowDisambiguator.isIncompletePartial(rawIndic) -> 1150L
+                else -> 750L
             }
             val chatRunnable = Runnable {
                 unmatchedStableRunnable = null
@@ -1367,7 +1382,8 @@ class FastVoiceService : Service() {
         val words = TwoStepCommands.tokenizeSpoken(text)
         if (words.size < consumedWordCount) consumedWordCount = 0
         val consumedPrefix = if (consumedWordCount > 0) words.take(consumedWordCount).joinToString(" ") else ""
-        val asciiSeg = words.drop(consumedWordCount).dropWhile { it == "then" || it == "and" }.joinToString(" ")
+        val segWords = words.drop(consumedWordCount).dropWhile { it == "then" || it == "and" }
+        val asciiSeg = segWords.joinToString(" ")
         val seg = if (hasDevanagari) rawIndic else asciiSeg
         val geminiSeg = if (hasDevanagari || (consumedWordCount == 0 && WorkflowDisambiguator.hasPreservedPunctuation(rawIndic))) {
             rawIndic
@@ -1378,34 +1394,65 @@ class FastVoiceService : Service() {
         cancelUnmatchedFastTrigger()
         if (geminiSeg.length < 3) return
 
+        // 0) Hardcoded Brave YouTube "play <song>" rule ALWAYS wins before saved/taught macros or prefs
+        val hardPlayPlan = if (!hasDevanagari) {
+            LocalChainPlanner.plan(seg)?.takeIf { p ->
+                p.mid.isEmpty() && p.head.isNotEmpty() && p.head.any { it.startsWith("Q:brave youtube|") }
+            }
+        } else null
+
+        // 1) Bare-metal O(1) learned workflows (taught via Gemini or saved in CommandRegistry) — 0ms cloud latency
+        val taughtRec = if (hardPlayPlan == null) WorkflowPreferenceStore.matchLocalTaughtO1(rawIndic, seg) else null
+        val taughtTpl = if (hardPlayPlan == null && taughtRec == null && !hasDevanagari && segWords.size >= 2) {
+            WorkflowPreferenceStore.matchLocalTaughtTemplateO1(segWords)
+        } else null
+        val multiHit = if (hardPlayPlan == null && taughtRec == null && taughtTpl == null && !hasDevanagari && segWords.isNotEmpty()) {
+            TwoStepCommands.matchMultiStepTailO1(voiceIndex, segWords, 0)?.takeIf { it.matchedPhrase == seg }
+        } else null
+        val tplHit = taughtTpl ?: if (hardPlayPlan == null && taughtRec == null && multiHit == null && !hasDevanagari && segWords.size >= 2) {
+            TwoStepCommands.matchTemplateO1(voiceIndex, segWords, 0)
+        } else null
+
+        val hasLearnedLocal = taughtRec != null || multiHit != null || tplHit != null
         val chain = !hasDevanagari && chainWords.containsMatchIn(seg)
-        val hit = if (hasDevanagari || chain) null else TwoStepCommands.matchTailO1(voiceIndex, seg.split(' '), 0, false)
-            ?.takeIf { it.matchedPhrase == seg }
-        val rawPlan = if (hasDevanagari || hit != null) null else LocalChainPlanner.plan(seg)?.takeIf { it.mid.isEmpty() && it.head.isNotEmpty() }
+        val hit = if (hardPlayPlan != null || hasLearnedLocal || hasDevanagari || chain || segWords.isEmpty()) {
+            null
+        } else {
+            TwoStepCommands.matchTailO1(voiceIndex, segWords, 0, false)?.takeIf { it.matchedPhrase == seg }
+        }
+        val rawPlan = hardPlayPlan ?: if (hasDevanagari || hasLearnedLocal || hit != null) null else LocalChainPlanner.plan(seg)?.takeIf { it.mid.isEmpty() && it.head.isNotEmpty() }
         val needsBrowserDisambig = rawPlan != null &&
             rawPlan.head.any { it.startsWith("U:") && !it.contains('|') } &&
             WorkflowPreferenceStore.get("OPEN_WEBSITE") == null &&
-            WorkflowDisambiguator.hasMultipleBrowsers(applicationContext)
+            WorkflowDisambiguator.hasMultipleBrowsersCached(applicationContext)
         val plan = if (needsBrowserDisambig) null else rawPlan
         val appHint = if (consumedWordCount > 0) {
             lastConsumedTwoStep?.item?.let { it.pkgName.ifBlank { it.name } }.orEmpty()
         } else ""
-        val rawReflex = if (hasDevanagari || chain || hit != null || plan != null) null
+        val rawReflex = if (hasDevanagari || chain || hasLearnedLocal || hit != null || plan != null) null
             else HotDomReflex.matchAction(seg, allowFuzzy = !isPartial, contextAppHint = appHint)
         val needsSearchDisambig = rawReflex is HotDomReflex.ReflexAction.WriteOrSearch &&
             rawReflex.isSearch &&
             rawReflex.appHint.isBlank() &&
             WorkflowPreferenceStore.get("WEB_SEARCH") == null &&
-            WorkflowDisambiguator.hasMultipleBrowsers(applicationContext)
+            WorkflowDisambiguator.hasMultipleBrowsersCached(applicationContext)
         val reflex = if (needsSearchDisambig) null else rawReflex
         val typing = reflex is HotDomReflex.ReflexAction.WriteOrSearch || reflex is HotDomReflex.ReflexAction.TypeText
+        val isMultiPrefix = hit != null && TwoStepCommands.isMultiStepPrefix(voiceIndex, hit.matchedPhrase)
 
         val waitMs = when {
             !isPartial -> 0L
             seg.endsWith(" then") || seg.endsWith(" and") -> 950L
-            hit != null -> if (hit.item.kind == TwoStepKind.ON_OFF) 0L else 60L
+            taughtRec != null -> 0L
+            multiHit != null -> 0L
+            hit != null -> when {
+                isMultiPrefix -> 450L
+                hit.item.kind == TwoStepKind.ON_OFF -> 0L
+                else -> 60L
+            }
             reflex != null && !typing -> 60L
             plan != null && plan.head.all { it == "H" || it == "B" } -> 40L
+            tplHit != null -> 320L
             plan != null || typing -> 380L
             WorkflowDisambiguator.isIncompletePartial(geminiSeg) -> 1400L
             else -> 900L
@@ -1415,7 +1462,7 @@ class FastVoiceService : Service() {
             unmatchedStableRunnable = null
             if (destroyed || !isRunning || liveMicPaused) return@Runnable
             val stop = seg == "stop" || seg == "cancel"
-            val hot = hit != null || plan != null || reflex != null
+            val hot = hasLearnedLocal || hit != null || plan != null || reflex != null
             val semanticHindi = WorkflowDisambiguator.isHindiOrSemanticCommand(geminiSeg)
             if (!hot && !stop && !semanticHindi && (!seg.contains(' ') ||
                     (seg.substringBefore(' ') !in commandVerbs && !TaskIntentFilter.isLikelyTask(applicationContext, seg)))
@@ -1423,6 +1470,9 @@ class FastVoiceService : Service() {
             if (GeminiLearnerService.isSessionActive()) GeminiLearnerService.cancelSession()
             val t0 = SystemClock.elapsedRealtimeNanos()
             when {
+                taughtRec != null -> fireSavedMacroHit(taughtRec, rawIndic, words.size, t0, tagLabel = "TAUGHT-O1")
+                multiHit != null -> fireSavedMacroHit(multiHit.record, multiHit.matchedPhrase, words.size, t0, tagLabel = "MULTI-O1")
+                tplHit != null -> fireTemplateHit(tplHit, seg, words.size, t0)
                 hit != null -> fireTwoStepHit(hit, seg, words.size, t0, isPartial, null)
                 plan != null -> {
                     consumedWordCount = words.size
@@ -1463,6 +1513,82 @@ class FastVoiceService : Service() {
         lastUnmatchedPartialNorm = geminiSeg
         unmatchedStableRunnable = r
         if (waitMs == 0L) r.run() else mainHandler.postDelayed(r, waitMs)
+    }
+
+    private fun fireSavedMacroHit(
+        record: CommandRecord,
+        matchedPhrase: String,
+        wordsSize: Int,
+        tEntryNs: Long,
+        tagLabel: String
+    ) {
+        val key = "multi:${record.id}:${record.triggerName}"
+        val now = SystemClock.elapsedRealtime()
+        if (key == lastFireKey && now - lastFireAtMs < DUPLICATE_COOLDOWN_MS) {
+            consumedWordCount = wordsSize
+            return
+        }
+        lastFireKey = key
+        lastFireAtMs = now
+        lastExecutedTaskPhrase = record.triggerName
+        lastExecutedTaskAtMs = now
+        consumedWordCount = wordsSize
+        val matchUs = ((SystemClock.elapsedRealtimeNanos() - tEntryNs) / 1000L).coerceAtLeast(1L)
+        val stepCount = (record.preWarmedAction as? ActionSpec.RecordedMacroAction)?.steps?.size ?: 1
+        lastExecution = "RUN [$tagLabel ${stepCount}s | match ${matchUs}us] ${record.triggerName}"
+        execSeq.incrementAndGet()
+        HotPath.noteHit()
+        TeachOverlayController.flashFastestTask(record.triggerName, "Local $tagLabel · ${matchUs}us")
+        Log.i(TAG, "O(1) $tagLabel [${matchUs}us] -> '${record.triggerName}' via '$matchedPhrase'")
+        notifyUi(force = true)
+
+        CommandRouter.dispatchSavedCommandFast(applicationContext, record, matchedPhrase) { ok, detail, ms ->
+            val status = if (ok) "OK" else "FAIL"
+            lastExecution = "$status [$tagLabel ${ms}ms | match ${matchUs}us] ${record.triggerName} -> $detail"
+            execSeq.incrementAndGet()
+            notifyUi(force = true)
+            if (!ok && !destroyed && isRunning && !GeminiLearnerService.isSessionActive()) {
+                Log.i(TAG, "Local $tagLabel '${record.triggerName}' failed ($detail) -> routing to Gemini")
+                GeminiLearnerService.runTask(applicationContext, record.triggerName)
+            }
+        }
+    }
+
+    private fun fireTemplateHit(
+        hit: OpcodeIrEngine.TemplateMatch,
+        primary: String,
+        wordsSize: Int,
+        tEntryNs: Long
+    ) {
+        val key = "tpl:${hit.record.id}:${hit.pattern}:${hit.slotValues}"
+        val now = SystemClock.elapsedRealtime()
+        if (key == lastFireKey && now - lastFireAtMs < DUPLICATE_COOLDOWN_MS) {
+            consumedWordCount = wordsSize
+            return
+        }
+        lastFireKey = key
+        lastFireAtMs = now
+        lastExecutedTaskPhrase = primary
+        lastExecutedTaskAtMs = now
+        consumedWordCount = wordsSize
+        val matchUs = ((SystemClock.elapsedRealtimeNanos() - tEntryNs) / 1000L).coerceAtLeast(1L)
+        lastExecution = "RUN [TPL ${hit.materializedSteps.size}s | match ${matchUs}us] ${hit.pattern}"
+        execSeq.incrementAndGet()
+        HotPath.noteHit()
+        TeachOverlayController.flashFastestTask(primary, "Local TPL · ${matchUs}us")
+        Log.i(TAG, "O(1) TEMPLATE [${matchUs}us] -> '${hit.pattern}' slots=${hit.slotValues}")
+        notifyUi(force = true)
+
+        CommandRouter.dispatchTemplateFast(applicationContext, hit, primary) { ok, detail, ms ->
+            val status = if (ok) "OK" else "FAIL"
+            lastExecution = "$status [TPL ${ms}ms | match ${matchUs}us] ${hit.pattern} -> $detail"
+            execSeq.incrementAndGet()
+            notifyUi(force = true)
+            if (!ok && !destroyed && isRunning && !GeminiLearnerService.isSessionActive()) {
+                Log.i(TAG, "Local TPL '${hit.pattern}' failed ($detail) -> routing to Gemini")
+                GeminiLearnerService.runTask(applicationContext, primary)
+            }
+        }
     }
 
     private fun tryFireHotDomReflex(

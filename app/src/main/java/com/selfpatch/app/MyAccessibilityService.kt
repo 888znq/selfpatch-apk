@@ -29,8 +29,9 @@ class MyAccessibilityService : AccessibilityService() {
         DeviceTelemetryStore.init(warmCtx)
         AutomationSessionManager.initApp(warmCtx)
         com.selfpatch.app.automation.HeadlessAutomationReceiver.register(warmCtx)
+        LiveDomIndex.onServiceConnected(this)
         Thread({ CommandRegistry.init(warmCtx) }, "SelfPatchWarm").start()
-        Log.i(TAG, "AccessibilityService connected -> headless zero-OCR zero-overlay mode (IDLE)")
+        Log.i(TAG, "AccessibilityService connected -> always-hot DOM + visual cache active")
         FastVoiceService.startSafely(this)
     }
 
@@ -38,13 +39,12 @@ class MyAccessibilityService : AccessibilityService() {
         val pkg = event?.packageName?.toString()
         if (!pkg.isNullOrBlank()) lastPackage = pkg
 
-        // Zero continuous background drain: ignore all Accessibility IPC when IDLE
-        if (!AutomationSessionManager.isArmed()) return
-
         DeviceTelemetryStore.onAccessibilityEvent(event)
         if (!FastAccessibilityActuator.isBatchRunning) {
-            UiStateIndexer.onAccessibilityEvent(this, event)
             LiveDomIndex.onAccessibilityEvent(this, event)
+            if (AutomationSessionManager.isArmed()) {
+                UiStateIndexer.onAccessibilityEvent(this, event)
+            }
         }
     }
 

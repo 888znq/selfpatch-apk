@@ -36,7 +36,7 @@ object ContextWireEmitter {
         preSteps: List<MacroStep>,
         gen: Long,
         loopWarning: String = "",
-        maxNodes: Int = 90
+        maxNodes: Int = 130
     ): EmittedPacket {
         val t0 = SystemClock.elapsedRealtimeNanos()
         val outStr = synchronized(lock) {
@@ -66,6 +66,9 @@ object ContextWireEmitter {
 
             val tel = fb.telemetry(telCursor)
             sb.append(" FG:").append(tel?.fgPkg?.ifBlank { "unknown" } ?: "unknown")
+            if (tel != null && tel.fgActivity.isNotEmpty()) {
+                sb.append(" ACT:").append(tel.fgActivity.replace(' ', '_').take(32))
+            }
             if (preSteps.isNotEmpty()) {
                 sb.append(" DONE:").append(preSteps.joinToString(">") { it.summary() })
             }
@@ -138,9 +141,9 @@ object ContextWireEmitter {
                 sb.append("\nWARN:").append(loopWarning)
             }
 
-            // Layer 1 pure Hot-Cache DOM nodes (labeled action/editable targets first, zero OCR)
+            // Layer 1 full Hot-Cache DOM nodes (labeled action/editable targets first, then scrollable/text)
             sb.append("\nD:")
-            val nodeBudget = maxOf(maxNodes, 90)
+            val nodeBudget = maxOf(maxNodes, 125)
             val totalEls = fb.elementsLength
             var emitted = 0
             // Pass 1a: Labeled editable & clickable targets (Send, Search, Keypad, Menu icons)
@@ -183,18 +186,26 @@ object ContextWireEmitter {
                 }
             }
 
-            // Readable values strip (R:) for reasoning tasks (battery %, prices, calculations)
+            // Full readable screen strip (R:) for reasoning (headings, messages, prices, results, errors)
             var readN = 0
-            for (i in 0 until totalEls) {
-                if (readN >= 8) break
-                val el = fb.elements(elCursor, i) ?: continue
-                val f = el.flags
-                if ((f and UiFlags.CLICKABLE) != 0 && (f and UiFlags.OCR_VIRTUAL) == 0) continue
-                val t = el.text
-                if (t.isBlank()) continue
-                if (readN == 0) sb.append("\nR:") else sb.append(';')
-                sb.append(t.replace(';', ' ').replace('\n', ' ').take(24))
-                readN++
+            val seenRead = HashSet<String>(32)
+            for (pass in 0..1) {
+                if (readN >= 28) break
+                for (i in 0 until totalEls) {
+                    if (readN >= 28) break
+                    val el = fb.elements(elCursor, i) ?: continue
+                    val f = el.flags
+                    val isClickable = (f and UiFlags.CLICKABLE) != 0
+                    if (pass == 0 && isClickable) continue
+                    if (pass == 1 && !isClickable) continue
+                    val raw = el.text.ifBlank { el.desc }.trim()
+                    if (raw.length < 2) continue
+                    val clean = raw.replace(';', ' ').replace('\n', ' ').take(56)
+                    if (!seenRead.add(clean.lowercase())) continue
+                    if (readN == 0) sb.append("\nR:") else sb.append(';')
+                    sb.append(clean)
+                    readN++
+                }
             }
 
             sb.toString()
@@ -213,19 +224,30 @@ object ContextWireEmitter {
             (f and UiFlags.SCROLLABLE) != 0 -> 'S'
             else -> 'T'
         }
-        val sid = el.shortId.replace(';', ' ').take(14)
+        val sid = el.shortId.replace(';', ' ').take(18)
         sb.append(el.id).append(tag).append(':').append(sid)
         val extra = el.text.ifBlank { el.desc }
         if (extra.isNotEmpty() && !extra.equals(el.shortId, ignoreCase = true)) {
-            sb.append('(').append(extra.replace(';', ' ').replace(')', ' ').take(16)).append(')')
+            sb.append('(').append(extra.replace(';', ' ').replace(')', ' ').take(34)).append(')')
         }
+        if (el.text.isNotEmpty() && el.desc.isNotEmpty() &&
+            !el.desc.equals(el.text, ignoreCase = true) && !el.desc.equals(el.shortId, ignoreCase = true)
+        ) {
+            sb.append("[d=").append(el.desc.replace(';', ' ').take(22)).append(']')
+        }
+        if (el.hint.isNotEmpty() && !el.hint.equals(extra, ignoreCase = true)) {
+            sb.append("[h=").append(el.hint.replace(';', ' ').take(20)).append(']')
+        }
+        if (el.stateDesc.isNotEmpty()) sb.append("[st=").append(el.stateDesc.replace(';', ' ').take(16)).append(']')
         if ((f and UiFlags.CHECKED) != 0) sb.append("[chk]")
         if ((f and UiFlags.SELECTED) != 0) sb.append("[sel]")
         if ((f and UiFlags.FOCUSED) != 0) sb.append("[foc]")
+        if ((f and UiFlags.ENABLED) == 0 && (f and (UiFlags.CLICKABLE or UiFlags.EDITABLE)) != 0) sb.append("[dis]")
         if (el.rangeInfo.isNotEmpty()) sb.append("[rng=").append(el.rangeInfo).append(']')
         if (el.paneTitle.isNotEmpty() && !el.paneTitle.equals(el.shortId, ignoreCase = true)) {
             sb.append("[p=").append(el.paneTitle.replace(';', ' ').take(14)).append(']')
         }
+        if (el.targetUrl.isNotEmpty()) sb.append("[u=").append(el.targetUrl.replace(';', ' ').take(36)).append(']')
         if (tag != 'T') sb.append('@').append(el.cx).append(',').append(el.cy)
     }
 }

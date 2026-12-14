@@ -25,7 +25,7 @@ object PerceptionAssembler {
 
     private const val TAG = "GeminiLearner"
     private const val COMBINED_OCR_CEILING_MS = 220L
-    private const val FRAME_GRAB_BUDGET_MS = 110L
+    private const val FRAME_GRAB_BUDGET_MS = 140L
 
     data class PackedResult(
         val frame: PerceptionFrame,
@@ -44,7 +44,7 @@ object PerceptionAssembler {
 
     private val frameSeq = AtomicLong(0L)
     private val builderLock = Any()
-    private val sharedBuilder = FlatBufferBuilder(32 * 1024)
+    private val sharedBuilder = FlatBufferBuilder(64 * 1024)
     private val scratchHist = ArrayList<ActionHistoryRing.Slot>(8)
 
     suspend fun captureAndPack(
@@ -52,14 +52,29 @@ object PerceptionAssembler {
         intent: IntentContextBus.IntentInputSnapshot,
         turnGen: Long,
         forceFreshDom: Boolean = false,
-        maxDomElements: Int = 95,
-        @Suppress("UNUSED_PARAMETER") allowOcr: Boolean = false
+        maxDomElements: Int = 150,
+        @Suppress("UNUSED_PARAMETER") allowOcr: Boolean = false,
+        includeVisual: Boolean = true
     ): PackedResult = coroutineScope {
         val frameId = frameSeq.incrementAndGet()
 
-        // 1) Scatter: Layer 1 Hot-Cache DOM + Layer 3 Telemetry + Layer 4 History (0ms OCR/screenshot)
+        // 1) Scatter: parallel hot visual grab when forcing fresh DOM, plus Layer 1 DOM + Layer 3 Telemetry + Layer 4 History
+        val parallelVisualDeferred = if (includeVisual && forceFreshDom) {
+            async {
+                val vt0 = SystemClock.elapsedRealtimeNanos()
+                val bytes = HardwareFrameGrabber.grabJpegBounded(
+                    maxSide = 640,
+                    quality = 55,
+                    timeoutMs = FRAME_GRAB_BUDGET_MS,
+                    allowCachedFallback = false
+                )
+                val vUs = ((SystemClock.elapsedRealtimeNanos() - vt0) / 1000L).toInt().coerceAtLeast(1)
+                bytes to vUs
+            }
+        } else null
+
         val domT0 = SystemClock.elapsedRealtimeNanos()
-        val dom = LiveDomIndex.getHotSnapshot(maxAgeMs = 650L, maxElements = maxDomElements, forceFresh = forceFreshDom)
+        val dom = LiveDomIndex.getHotSnapshot(maxAgeMs = 1200L, maxElements = maxDomElements, forceFresh = forceFreshDom)
         val domUs = ((SystemClock.elapsedRealtimeNanos() - domT0) / 1000L).toInt().coerceAtLeast(1)
 
         DeviceTelemetryStore.updateFromDom(dom)
@@ -68,12 +83,39 @@ object PerceptionAssembler {
 
         val loopWarn = ActionHistoryRing.detectLoopWarning(turnGen, dom.domHash64, dom.activePkg)
 
-        // HARD RULE 1: Permanently bypass Layer 2 OCR & HardwareFrameGrabber visual capture (0ms overhead).
+        // 2) Layer 2 Always-Hot Visual Frame Cache (0ms RAM hit when cached; <=140ms bounded fallback)
         val fusedNodes = dom.nodes
         val ocrFusedCount = 0
         val ocrRawCount = 0
-        val ocrUs = 0
-        val jpegBytes: ByteArray? = null
+        val (jpegBytes, visualUs) = if (!includeVisual) {
+            null to 0
+        } else if (parallelVisualDeferred != null) {
+            val (freshBytes, vUs) = parallelVisualDeferred.await()
+            val resolved = if (freshBytes != null) {
+                HardwareFrameGrabber.putHotJpeg(freshBytes, dom.domHash64, dom.activePkg)
+                freshBytes
+            } else {
+                HardwareFrameGrabber.getHotJpegFallback(expectedPkg = dom.activePkg, maxAgeMs = 4500L)
+            }
+            resolved to vUs
+        } else {
+            val hot = HardwareFrameGrabber.getHotJpeg(expectedDomHash64 = dom.domHash64, maxAgeMs = 4500L)
+            if (hot != null) {
+                hot to 1
+            } else {
+                val vt0 = SystemClock.elapsedRealtimeNanos()
+                val fresh = HardwareFrameGrabber.grabJpegBounded(
+                    maxSide = 640,
+                    quality = 55,
+                    timeoutMs = FRAME_GRAB_BUDGET_MS,
+                    domHash64 = dom.domHash64,
+                    activePkg = dom.activePkg
+                )
+                val vUs = ((SystemClock.elapsedRealtimeNanos() - vt0) / 1000L).toInt().coerceAtLeast(1)
+                fresh to vUs
+            }
+        }
+        val ocrUs = visualUs
 
         // Update active hot lookup so #id taps resolve cached DOM nodes in <1us
         LiveDomIndex.setActiveFusedElements(fusedNodes)
@@ -276,12 +318,16 @@ object PerceptionAssembler {
     }
 
     fun logMetrics(res: PackedResult, wireUs: Int) {
-        val ocrMs = res.ocrUs / 1000
+        val visMs = res.ocrUs / 1000
+        val visBytes = res.frame.frameBytesAsByteBuffer()?.remaining() ?: 0
+        val visErr = if (visBytes == 0 && HardwareFrameGrabber.lastErrorCode != 0) {
+            "[${HardwareFrameGrabber.errorCodeName(HardwareFrameGrabber.lastErrorCode)}]"
+        } else ""
         Log.i(
             TAG,
             "PERCEPT[frame=#${res.frame.frameId}] dom=${res.domUs}us(${res.frame.elementsLength}el) " +
-                "ocr=${ocrMs}ms(+${res.ocrFusedCount}oc) tel=${res.telUs}us hist=${res.histUs}us " +
-                "pack=${res.packUs}us(${res.totalBytes}bytes) wire=${wireUs}us rawOcr=${res.ocrRawCount}"
+                "vis=${visBytes}B(${visMs}ms)$visErr tel=${res.telUs}us hist=${res.histUs}us " +
+                "pack=${res.packUs}us(${res.totalBytes}bytes) wire=${wireUs}us"
         )
     }
 }

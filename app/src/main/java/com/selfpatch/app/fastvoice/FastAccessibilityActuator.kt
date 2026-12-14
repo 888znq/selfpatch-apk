@@ -18,6 +18,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.selfpatch.app.MyAccessibilityService
 import com.selfpatch.app.context.ActionHistoryRing
+import com.selfpatch.app.context.HardwareFrameGrabber
 import com.selfpatch.app.context.LiveDomIndex
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -535,6 +536,7 @@ object FastAccessibilityActuator {
             return true to executed
         } finally {
             isBatchRunning = false
+            MyAccessibilityService.instance?.let { LiveDomIndex.scheduleScrape(it, force = true) }
         }
     }
 
@@ -573,14 +575,17 @@ object FastAccessibilityActuator {
         awaitUiChangedFast(sigBefore, maxMs = maxMs, minElements = minElements)
     }
 
+    fun syncFromLiveDom(snap: LiveDomIndex.RichDomSnapshot) {
+        if (snap.nodes.isEmpty()) return
+        val legacy = ArrayList<DomElement>(snap.nodes.size)
+        for (n in snap.nodes) legacy.add(n.toLegacyDomElement())
+        lastDomSnapshot = DomSnapshot(snap.screenW, snap.screenH, snap.activePkg, legacy, "")
+        lastDomUpdatedAtMs = snap.capturedAtMs
+    }
+
     fun warmHotDomAsync(force: Boolean = false) {
-        if (!com.selfpatch.app.automation.AutomationSessionManager.isArmed()) return
-        val now = SystemClock.elapsedRealtime()
-        if (!force && now - lastWarmScheduleMs < 110L) return
-        lastWarmScheduleMs = now
-        hotDomExec.execute {
-            runCatching { scrapeFullDom(maxElements = 95, publishToOverlay = false) }
-        }
+        val svc = MyAccessibilityService.instance ?: return
+        LiveDomIndex.scheduleScrape(svc, force = force)
     }
 
     fun getHotDomFast(maxAgeMs: Long = 350L, maxElements: Int = 95, buildDump: Boolean = true): DomSnapshot {
@@ -1484,10 +1489,12 @@ object FastAccessibilityActuator {
         getHotDomFast(maxAgeMs = 350L, maxElements = maxNodes).neuralDump
 
     suspend fun captureScreenshotBase64(
-        @Suppress("UNUSED_PARAMETER") maxSide: Int = 720,
-        @Suppress("UNUSED_PARAMETER") quality: Int = 55
+        maxSide: Int = 640,
+        quality: Int = 55
     ): String? {
-        // Hard constraint: zero screenshot capture and zero OCR; pure headless AccessibilityNodeInfo only
-        return null
+        val bytes = HardwareFrameGrabber.getHotJpeg(maxAgeMs = 2500L)
+            ?: HardwareFrameGrabber.grabJpegBounded(maxSide = maxSide, quality = quality, timeoutMs = 180L)
+            ?: return null
+        return Base64.encodeToString(bytes, Base64.NO_WRAP)
     }
 }
