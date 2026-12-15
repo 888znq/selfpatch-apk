@@ -166,6 +166,13 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         dp = resources.displayMetrics.density
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility =
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
 
         buildLayout()
         ensureMicAndStartVoice()
@@ -284,14 +291,14 @@ class MainActivity : Activity() {
     private fun buildLayout() {
         val gap = px(2).coerceAtLeast(2)
         val root = FrameLayout(this).apply {
-            setBackgroundColor(BG)
+            setBackgroundColor(Color.parseColor("#01020A"))
         }
 
-        // ---- 1. Home Screen: Zero-Animation Glanceable Information Dashboard ----
+        // ---- 1. Home Screen: Full Edge-to-Edge Immersive Milky Way + Floating LLF-HS ----
         homeView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(BG)
-            setPadding(gap * 2, px(34), gap * 2, gap * 3)
+            setBackgroundColor(Color.parseColor("#01020A"))
+            setPadding(0, 0, 0, 0)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT

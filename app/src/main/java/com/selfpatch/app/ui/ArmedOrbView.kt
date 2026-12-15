@@ -1,22 +1,27 @@
 package com.selfpatch.app.ui
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
-/** Bare-metal electric LLF-HS visual: clean anatomical brain + reflex-animated Condylostylus legs with lightning flashes. */
+/** Bare-metal electric LLF-HS floating weightlessly inside an immersive Milky Way galaxy. */
 class ArmedOrbView(context: Context) : View(context) {
 
     enum class Mode { OFF, ARMED, LIVE }
@@ -48,11 +53,61 @@ class ArmedOrbView(context: Context) : View(context) {
         var whiteHot = false
     }
 
+    private class Meteor {
+        var active = false
+        var startX = 0f
+        var startY = 0f
+        var vx = 0f
+        var vy = 0f
+        var birthMs = 0L
+        var lifeMs = 500L
+        var length = 120f
+        var nextSpawnMs = 0L
+    }
+
     private val density = resources.displayMetrics.density
 
     private val electricBlue = Color.parseColor("#008CFF")
     private val electricCyan = Color.parseColor("#38ECFF")
     private val electricCore = Color.parseColor("#E8FDFF")
+
+    // Milky Way backdrop + live space paints (zero per-frame allocations)
+    private var milkyWayBitmap: Bitmap? = null
+    private var milkyWayW = 0
+    private var milkyWayH = 0
+    private val bgBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val bgDestRect = RectF()
+    private val spaceStarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val starFlarePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val dustPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val meteorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val cosmicWashPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    // Live parallax twinkling starfield arrays
+    private val starX = FloatArray(LIVE_STAR_COUNT)
+    private val starY = FloatArray(LIVE_STAR_COUNT)
+    private val starR = FloatArray(LIVE_STAR_COUNT)
+    private val starDepth = FloatArray(LIVE_STAR_COUNT)
+    private val starColor = IntArray(LIVE_STAR_COUNT)
+    private val starPhase = FloatArray(LIVE_STAR_COUNT)
+    private val starSpeed = FloatArray(LIVE_STAR_COUNT)
+    private val starHasFlare = BooleanArray(LIVE_STAR_COUNT)
+
+    // Drifting cosmic dust motes (split behind & in front of the floating LLF-HS for 3D depth)
+    private val dustX = FloatArray(DUST_COUNT)
+    private val dustY = FloatArray(DUST_COUNT)
+    private val dustR = FloatArray(DUST_COUNT)
+    private val dustDepth = FloatArray(DUST_COUNT)
+    private val dustPhase = FloatArray(DUST_COUNT)
+    private val dustColor = IntArray(DUST_COUNT)
+
+    private val meteors = Array(METEOR_COUNT) { Meteor() }
 
     private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val brainFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -126,23 +181,39 @@ class ArmedOrbView(context: Context) : View(context) {
     private val bolts = Array(BOLT_POOL_SIZE) { Bolt() }
     private val ptsX = FloatArray(9)
     private val ptsY = FloatArray(9)
+    private val localPt = FloatArray(2)
 
+    private var viewW = 0
+    private var viewH = 0
     private var cx = 0f
     private var cy = 0f
     private var scale = 0f
     private var lastFrameMs = 0L
+    private var animTimeSec = 0f
     private var nextBoltSpawnMs = 0L
     private var nextFlashMs = 0L
     private var doubleStrikeMs = 0L
     private var flashEnergy = 0f
     private var charge = 0f
     private var charging = false
+    private var skyPanning = false
     private var touchX = 0f
     private var touchY = 0f
     private var lastMoveKickX = 0f
     private var lastMoveKickY = 0f
     private var burstStartMs = 0L
     private var rngState = 0x5E1F9A7C
+
+    // Live floating LLF-HS zero-gravity transform + Milky Way parallax state
+    private var floatX = 0f
+    private var floatY = 0f
+    private var floatRotDeg = 0f
+    private var floatScale = 1f
+    private var parallaxX = 0f
+    private var parallaxY = 0f
+    private var targetPanX = 0f
+    private var targetPanY = 0f
+    private var isWindowVisible = true
 
     fun fire() {
         val now = SystemClock.uptimeMillis()
@@ -155,22 +226,320 @@ class ArmedOrbView(context: Context) : View(context) {
         invalidate()
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        isWindowVisible = windowVisibility == VISIBLE
+        lastFrameMs = 0L
+        if (viewW > 0 && viewH > 0 && milkyWayBitmap == null) {
+            rebuildMilkyWayBackdrop(viewW, viewH)
+        }
+        postInvalidateOnAnimation()
+    }
+
+    override fun onDetachedFromWindow() {
+        milkyWayBitmap?.recycle()
+        milkyWayBitmap = null
+        super.onDetachedFromWindow()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        isWindowVisible = visibility == VISIBLE
+        if (isWindowVisible) {
+            lastFrameMs = 0L
+            postInvalidateOnAnimation()
+        }
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        viewW = w
+        viewH = h
         cx = w * 0.5f
         cy = h * 0.5f
-        scale = min(w, h) * 0.36f
-        if (scale <= 0f) return
+        scale = min(w, h) * 0.34f
+        if (scale <= 0f || w <= 0 || h <= 0) return
 
         haloPaint.shader = RadialGradient(
-            cx, cy, scale * 1.45f,
-            intArrayOf(0x702CE8FF, 0x33008CFF, 0x100044AA, 0x00000432),
-            floatArrayOf(0f, 0.36f, 0.72f, 1f),
+            cx, cy, scale * 1.6f,
+            intArrayOf(
+                Color.argb(118, 44, 232, 255),
+                Color.argb(58, 0, 140, 255),
+                Color.argb(20, 42, 68, 196),
+                Color.argb(0, 2, 4, 22)
+            ),
+            floatArrayOf(0f, 0.34f, 0.68f, 1f),
             Shader.TileMode.CLAMP
         )
 
+        cosmicWashPaint.shader = RadialGradient(
+            cx, cy, max(w, h) * 0.55f,
+            intArrayOf(
+                Color.argb(90, 56, 236, 255),
+                Color.argb(38, 92, 70, 224),
+                Color.argb(0, 2, 4, 18)
+            ),
+            floatArrayOf(0f, 0.45f, 1f),
+            Shader.TileMode.CLAMP
+        )
+
+        rebuildMilkyWayBackdrop(w, h)
+        initSpaceField(w, h)
         rebuildAnatomyPaths()
+
         val now = SystemClock.uptimeMillis()
         for (i in 0 until 6) spawnBolt(now, 0.85f)
+        for (i in 0 until METEOR_COUNT) {
+            meteors[i].active = false
+            meteors[i].nextSpawnMs = now + nextRange(1800f + i * 2600f, 5200f + i * 3200f).toLong()
+        }
+    }
+
+    private fun rebuildMilkyWayBackdrop(w: Int, h: Int) {
+        milkyWayBitmap?.recycle()
+        milkyWayBitmap = null
+
+        val aspect = h.toFloat() / w.toFloat().coerceAtLeast(1f)
+        val bw = (w * 0.78f * BACKDROP_OVERSCAN).toInt().coerceIn(320, 1080)
+        val bh = (bw * aspect).toInt().coerceIn(320, 2200)
+        milkyWayW = bw
+        milkyWayH = bh
+
+        val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        val wf = bw.toFloat()
+        val hf = bh.toFloat()
+        val minDim = min(wf, hf)
+        val diag = hypot(wf, hf)
+
+        // Deterministic PRNG for a curated, consistent Milky Way structure
+        var seed = 0x4D11C41B
+        fun rnd(): Int {
+            var x = seed
+            x = x xor (x shl 13)
+            x = x xor (x ushr 17)
+            x = x xor (x shl 5)
+            seed = if (x == 0) 0x2468ACE1 else x
+            return x
+        }
+        fun rf(): Float = (rnd() ushr 8) * (1f / 16777216f)
+        fun rr(a: Float, b: Float): Float = a + rf() * (b - a)
+        fun rGauss(): Float = (rf() + rf() + rf() - 1.5f) * 0.6667f
+
+        // 1. Deep cosmos void gradient
+        p.shader = LinearGradient(
+            0f, 0f, wf, hf,
+            intArrayOf(
+                Color.rgb(2, 3, 14),
+                Color.rgb(6, 9, 30),
+                Color.rgb(4, 6, 22),
+                Color.rgb(1, 2, 10)
+            ),
+            floatArrayOf(0f, 0.38f, 0.68f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        c.drawRect(0f, 0f, wf, hf, p)
+
+        // Galactic plane diagonal sweeping from bottom-left to top-right
+        val ax0 = wf * 0.04f
+        val ay0 = hf * 0.94f
+        val ax1 = wf * 0.96f
+        val ay1 = hf * 0.06f
+        val gdx = ax1 - ax0
+        val gdy = ay1 - ay0
+        val gLen = hypot(gdx, gdy).coerceAtLeast(1f)
+        val ux = gdx / gLen
+        val uy = gdy / gLen
+        val px = -uy
+        val py = ux
+        val midX = wf * 0.51f
+        val midY = hf * 0.52f
+
+        fun drawNebulaPuff(x: Float, y: Float, rad: Float, innerCol: Int, midCol: Int) {
+            if (rad <= 1f) return
+            p.shader = RadialGradient(
+                x, y, rad,
+                intArrayOf(innerCol, midCol, Color.argb(0, Color.red(midCol), Color.green(midCol), Color.blue(midCol))),
+                floatArrayOf(0f, 0.46f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            c.drawCircle(x, y, rad, p)
+        }
+
+        // 2. Wide outer indigo & cosmic violet Milky Way arm glow
+        for (i in 0 until 32) {
+            val t = rr(-0.62f, 0.62f)
+            val perp = rGauss() * minDim * 0.28f
+            val x = midX + ux * t * diag + px * perp
+            val y = midY + uy * t * diag + py * perp
+            val rad = minDim * rr(0.32f, 0.62f)
+            val coreProx = (1f - abs(t) * 1.25f).coerceIn(0.2f, 1f)
+            val a1 = (rr(26f, 52f) * coreProx).toInt().coerceIn(8, 70)
+            val a2 = (a1 * 0.45f).toInt()
+            when (i % 3) {
+                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 46, 32, 128), Color.argb(a2, 22, 18, 76))
+                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 24, 58, 138), Color.argb(a2, 12, 28, 80))
+                else -> drawNebulaPuff(x, y, rad, Color.argb(a1, 78, 30, 122), Color.argb(a2, 34, 14, 68))
+            }
+        }
+
+        // 3. Mid-band ionized teal, cyan, sapphire & rose nebulae
+        for (i in 0 until 26) {
+            val t = rr(-0.52f, 0.52f)
+            val perp = rGauss() * minDim * 0.16f
+            val x = midX + ux * t * diag + px * perp
+            val y = midY + uy * t * diag + py * perp
+            val rad = minDim * rr(0.16f, 0.36f)
+            val coreProx = (1f - abs(t) * 1.35f).coerceIn(0.25f, 1f)
+            val a1 = (rr(28f, 58f) * coreProx).toInt().coerceIn(10, 82)
+            val a2 = (a1 * 0.42f).toInt()
+            when (i % 4) {
+                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 30, 132, 198), Color.argb(a2, 14, 64, 132))
+                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 146, 66, 178), Color.argb(a2, 72, 28, 108))
+                2 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 72, 102, 212), Color.argb(a2, 30, 44, 124))
+                else -> drawNebulaPuff(x, y, rad, Color.argb(a1, 196, 118, 142), Color.argb(a2, 92, 46, 86))
+            }
+        }
+
+        // 4. Luminous Milky Way core bulge & star clouds (warm gold, peach-rose, starlight cream)
+        drawNebulaPuff(
+            midX - ux * diag * 0.04f,
+            midY - uy * diag * 0.04f,
+            minDim * 0.50f,
+            Color.argb(88, 224, 168, 122),
+            Color.argb(42, 118, 72, 136)
+        )
+        drawNebulaPuff(
+            midX + ux * diag * 0.03f,
+            midY + uy * diag * 0.03f,
+            minDim * 0.30f,
+            Color.argb(92, 255, 232, 188),
+            Color.argb(38, 196, 136, 110)
+        )
+        for (i in 0 until 20) {
+            val t = rr(-0.44f, 0.44f)
+            val sideOff = (if (i % 2 == 0) 1f else -1f) * rr(0.03f, 0.11f) * minDim
+            val x = midX + ux * t * diag + px * sideOff
+            val y = midY + uy * t * diag + py * sideOff
+            val rad = minDim * rr(0.09f, 0.22f)
+            val coreProx = (1f - abs(t) * 1.5f).coerceIn(0.25f, 1f)
+            val a1 = (rr(34f, 70f) * coreProx).toInt().coerceIn(12, 85)
+            val a2 = (a1 * 0.35f).toInt()
+            if (i % 3 == 0) {
+                drawNebulaPuff(x, y, rad, Color.argb(a1, 255, 228, 182), Color.argb(a2, 168, 118, 108))
+            } else {
+                drawNebulaPuff(x, y, rad, Color.argb(a1, 168, 214, 255), Color.argb(a2, 68, 104, 184))
+            }
+        }
+
+        // 5. The Great Rift: dark cosmic dust lanes carving realistic depth down the galactic spine
+        for (i in 0 until 28) {
+            val t = -0.50f + (i / 27f) * 1.0f + rr(-0.025f, 0.025f)
+            val waveOff = sin(t * 9.5f) * minDim * 0.038f + rr(-0.025f, 0.025f) * minDim
+            val x = midX + ux * t * diag + px * waveOff
+            val y = midY + uy * t * diag + py * waveOff
+            val rad = minDim * rr(0.065f, 0.145f)
+            val a1 = rr(125f, 188f).toInt()
+            val a2 = (a1 * 0.48f).toInt()
+            drawNebulaPuff(x, y, rad, Color.argb(a1, 2, 3, 12), Color.argb(a2, 4, 5, 18))
+        }
+
+        // 6. Dense background star dust (560 stars concentrated in the Milky Way river)
+        p.shader = null
+        val starPalette = intArrayOf(
+            Color.rgb(255, 255, 255),
+            Color.rgb(206, 232, 255),
+            Color.rgb(156, 206, 255),
+            Color.rgb(255, 234, 194),
+            Color.rgb(255, 204, 152),
+            Color.rgb(226, 200, 255)
+        )
+        for (i in 0 until 560) {
+            val inBand = i < 420
+            val sx: Float
+            val sy: Float
+            if (inBand) {
+                val t = rr(-0.62f, 0.62f)
+                val perp = rGauss() * minDim * rr(0.11f, 0.34f)
+                sx = midX + ux * t * diag + px * perp
+                sy = midY + uy * t * diag + py * perp
+            } else {
+                sx = rf() * wf
+                sy = rf() * hf
+            }
+            if (sx < 0f || sx > wf || sy < 0f || sy > hf) continue
+            val col = starPalette[i % starPalette.size]
+            val bright = rf()
+            val radius = when {
+                bright > 0.96f -> rr(1.3f, 2.2f)
+                bright > 0.78f -> rr(0.8f, 1.35f)
+                else -> rr(0.45f, 0.85f)
+            } * (bw / 720f).coerceIn(0.75f, 1.4f)
+
+            val alpha = when {
+                bright > 0.94f -> rr(195f, 250f)
+                bright > 0.65f -> rr(110f, 185f)
+                else -> rr(55f, 115f)
+            }.toInt()
+
+            if (bright > 0.92f) {
+                p.color = Color.argb((alpha * 0.28f).toInt(), Color.red(col), Color.green(col), Color.blue(col))
+                c.drawCircle(sx, sy, radius * 3.1f, p)
+            }
+            p.color = Color.argb(alpha, Color.red(col), Color.green(col), Color.blue(col))
+            c.drawCircle(sx, sy, radius, p)
+        }
+
+        // 7. Subtle cosmic vignette to frame the Milky Way depth
+        p.shader = RadialGradient(
+            wf * 0.5f, hf * 0.5f, diag * 0.62f,
+            intArrayOf(Color.argb(0, 0, 0, 0), Color.argb(40, 1, 2, 10), Color.argb(135, 1, 2, 9)),
+            floatArrayOf(0.45f, 0.80f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        c.drawRect(0f, 0f, wf, hf, p)
+
+        milkyWayBitmap = bmp
+    }
+
+    private fun initSpaceField(w: Int, h: Int) {
+        val wf = w.toFloat()
+        val hf = h.toFloat()
+        val palette = intArrayOf(
+            Color.rgb(255, 255, 255),
+            Color.rgb(184, 232, 255),
+            Color.rgb(138, 210, 255),
+            Color.rgb(255, 236, 198),
+            Color.rgb(220, 196, 255),
+            Color.rgb(112, 242, 255)
+        )
+        for (i in 0 until LIVE_STAR_COUNT) {
+            starX[i] = nextFloat() * wf
+            starY[i] = nextFloat() * hf
+            val depth = nextRange(0.22f, 1.0f)
+            starDepth[i] = depth
+            starR[i] = (0.65f + depth * depth * 1.45f) * density
+            starColor[i] = palette[i % palette.size]
+            starPhase[i] = nextRange(0f, (2.0 * PI).toFloat())
+            starSpeed[i] = nextRange(1.1f, 3.6f)
+            starHasFlare[i] = depth > 0.84f && (i % 3 == 0)
+        }
+
+        val dustPalette = intArrayOf(
+            Color.rgb(92, 224, 255),
+            Color.rgb(174, 152, 255),
+            Color.rgb(255, 222, 178),
+            Color.rgb(132, 248, 255)
+        )
+        for (i in 0 until DUST_COUNT) {
+            dustX[i] = nextFloat() * wf
+            dustY[i] = nextFloat() * hf
+            val depth = if (i < FOREGROUND_DUST_START) nextRange(0.25f, 0.65f) else nextRange(0.75f, 1.25f)
+            dustDepth[i] = depth
+            dustR[i] = nextRange(1.0f, 2.6f) * depth * density
+            dustPhase[i] = nextRange(0f, (2.0 * PI).toFloat())
+            dustColor[i] = dustPalette[i % dustPalette.size]
+        }
     }
 
     private fun rebuildAnatomyPaths() {
@@ -217,9 +586,192 @@ class ArmedOrbView(context: Context) : View(context) {
         }
     }
 
+    private fun updateFloatingPose(dtSec: Float) {
+        animTimeSec += dtSec
+        val t = animTimeSec
+        val damp = 1f - charge * 0.25f
+
+        // Smooth zero-gravity multi-harmonic levitation in the Milky Way
+        floatX = (sin(t * 0.52f) * 0.085f + cos(t * 0.29f) * 0.045f) * scale * damp
+        floatY = (sin(t * 0.78f + 0.65f) * 0.145f + cos(t * 0.37f) * 0.052f) * scale * damp
+        floatRotDeg = (sin(t * 0.44f) * 5.2f + cos(t * 0.26f) * 2.3f) * damp
+        floatScale = 1.0f + sin(t * 0.61f + 1.2f) * 0.036f + charge * 0.03f
+
+        // Smooth cosmic parallax combines automatic float counter-drift + gentle touch pan
+        if (!skyPanning) {
+            val decay = (1f - dtSec * 2.4f).coerceIn(0f, 1f)
+            targetPanX *= decay
+            targetPanY *= decay
+        }
+        val desiredPx = targetPanX - floatX * 0.22f
+        val desiredPy = targetPanY - floatY * 0.22f
+        val follow = (dtSec * 6.5f).coerceIn(0.05f, 1f)
+        parallaxX += (desiredPx - parallaxX) * follow
+        parallaxY += (desiredPy - parallaxY) * follow
+    }
+
+    private fun updateSpaceMotion(dtSec: Float, now: Long) {
+        val wf = viewW.toFloat()
+        val hf = viewH.toFloat()
+        if (wf <= 0f || hf <= 0f) return
+
+        // Slow cosmic stream drift along the Milky Way river
+        val baseDriftX = 4.2f * density * dtSec
+        val baseDriftY = -2.4f * density * dtSec
+        for (i in 0 until LIVE_STAR_COUNT) {
+            val d = starDepth[i]
+            var x = starX[i] + baseDriftX * d
+            var y = starY[i] + baseDriftY * d
+            if (x > wf + 8f) x -= (wf + 16f)
+            if (x < -8f) x += (wf + 16f)
+            if (y > hf + 8f) y -= (hf + 16f)
+            if (y < -8f) y += (hf + 16f)
+            starX[i] = x
+            starY[i] = y
+        }
+
+        for (i in 0 until DUST_COUNT) {
+            val d = dustDepth[i]
+            val sway = sin(animTimeSec * 0.7f + dustPhase[i]) * 5.5f * density * dtSec
+            var x = dustX[i] + (baseDriftX * 1.9f * d + sway)
+            var y = dustY[i] + (baseDriftY * 2.1f * d - 3.0f * density * dtSec * d)
+            if (x > wf + 14f) x -= (wf + 28f)
+            if (x < -14f) x += (wf + 28f)
+            if (y > hf + 14f) y -= (hf + 28f)
+            if (y < -14f) y += (hf + 28f)
+            dustX[i] = x
+            dustY[i] = y
+        }
+
+        // Occasional shooting stars gliding across deep space
+        for (i in 0 until METEOR_COUNT) {
+            val m = meteors[i]
+            if (m.active) {
+                if (now - m.birthMs >= m.lifeMs) {
+                    m.active = false
+                    m.nextSpawnMs = now + nextRange(3800f, 9200f).toLong()
+                }
+            } else if (now >= m.nextSpawnMs) {
+                m.active = true
+                m.birthMs = now
+                m.lifeMs = nextRange(420f, 760f).toLong()
+                m.startX = nextRange(wf * 0.15f, wf * 0.95f)
+                m.startY = nextRange(hf * 0.04f, hf * 0.45f)
+                val speed = nextRange(520f, 880f) * density
+                val ang = nextRange(2.15f, 2.68f) // Diagonal down-left across the sky
+                m.vx = cos(ang) * speed
+                m.vy = sin(ang) * speed
+                m.length = nextRange(58f, 118f) * density
+            }
+        }
+    }
+
+    private fun drawMilkyWayBackground(canvas: Canvas, now: Long, energy: Float, burst: Float) {
+        val wf = viewW.toFloat()
+        val hf = viewH.toFloat()
+
+        // 1. Pre-rendered Milky Way galactic river with smooth cosmic drift & parallax
+        val bmp = milkyWayBitmap
+        if (bmp != null && !bmp.isRecycled) {
+            val extraW = wf * (BACKDROP_OVERSCAN - 1f) * 0.5f
+            val extraH = hf * (BACKDROP_OVERSCAN - 1f) * 0.5f
+            val driftX = (sin(animTimeSec * 0.11f) * extraW * 0.35f + parallaxX * 0.45f)
+                .coerceIn(-extraW * 0.92f, extraW * 0.92f)
+            val driftY = (cos(animTimeSec * 0.09f) * extraH * 0.35f + parallaxY * 0.45f)
+                .coerceIn(-extraH * 0.92f, extraH * 0.92f)
+            bgDestRect.set(-extraW + driftX, -extraH + driftY, wf + extraW + driftX, hf + extraH + driftY)
+            canvas.drawBitmap(bmp, null, bgDestRect, bgBitmapPaint)
+        } else {
+            canvas.drawColor(Color.rgb(2, 3, 14))
+        }
+
+        // Subtle electric cosmic illumination wash when lightning or burst fires
+        val washAlpha = ((energy - 0.35f).coerceAtLeast(0f) * 58f + burst * 75f).toInt().coerceIn(0, 120)
+        if (washAlpha > 2) {
+            cosmicWashPaint.alpha = washAlpha
+            canvas.save()
+            canvas.translate(floatX * 0.5f, floatY * 0.5f)
+            canvas.drawRect(-wf * 0.2f, -hf * 0.2f, wf * 1.2f, hf * 1.2f, cosmicWashPaint)
+            canvas.restore()
+        }
+
+        // 2. Twinkling multi-depth parallax stars
+        for (i in 0 until LIVE_STAR_COUNT) {
+            val d = starDepth[i]
+            val sx = starX[i] + parallaxX * (0.25f + d * 0.85f)
+            val sy = starY[i] + parallaxY * (0.25f + d * 0.85f)
+            val tw = 0.45f + 0.55f * sin(animTimeSec * starSpeed[i] + starPhase[i])
+            val col = starColor[i]
+            val a = ((70f + 185f * tw) * (0.55f + 0.45f * d)).toInt().coerceIn(20, 255)
+            val r = starR[i] * (0.82f + 0.32f * tw)
+
+            if (starHasFlare[i] && tw > 0.55f) {
+                val flareLen = r * (3.6f + 2.8f * tw)
+                starFlarePaint.color = Color.argb((a * 0.48f).toInt(), Color.red(col), Color.green(col), Color.blue(col))
+                starFlarePaint.strokeWidth = max(0.8f, r * 0.42f)
+                canvas.drawLine(sx - flareLen, sy, sx + flareLen, sy, starFlarePaint)
+                canvas.drawLine(sx, sy - flareLen, sx, sy + flareLen, starFlarePaint)
+            }
+
+            spaceStarPaint.color = Color.argb((a * 0.26f).toInt(), Color.red(col), Color.green(col), Color.blue(col))
+            canvas.drawCircle(sx, sy, r * 2.3f, spaceStarPaint)
+
+            spaceStarPaint.color = Color.argb(a, Color.red(col), Color.green(col), Color.blue(col))
+            canvas.drawCircle(sx, sy, r, spaceStarPaint)
+        }
+
+        // 3. Shooting stars
+        for (i in 0 until METEOR_COUNT) {
+            val m = meteors[i]
+            if (!m.active) continue
+            val elapsedSec = (now - m.birthMs) * 0.001f
+            val prog = ((now - m.birthMs).toFloat() / m.lifeMs.toFloat()).coerceIn(0f, 1f)
+            val env = sin(prog * PI.toFloat())
+            val hx = m.startX + m.vx * elapsedSec
+            val hy = m.startY + m.vy * elapsedSec
+            val spd = hypot(m.vx, m.vy).coerceAtLeast(1f)
+            val nx = m.vx / spd
+            val ny = m.vy / spd
+            val tail = m.length * (0.45f + 0.55f * env)
+
+            // Outer soft cyan trail
+            meteorPaint.strokeWidth = 2.4f * density
+            meteorPaint.color = Color.argb((env * 75f).toInt().coerceIn(0, 255), 110, 224, 255)
+            canvas.drawLine(hx, hy, hx - nx * tail, hy - ny * tail, meteorPaint)
+
+            // Bright inner trail + white-hot head
+            meteorPaint.strokeWidth = 1.15f * density
+            meteorPaint.color = Color.argb((env * 235f).toInt().coerceIn(0, 255), 245, 252, 255)
+            canvas.drawLine(hx, hy, hx - nx * tail * 0.52f, hy - ny * tail * 0.52f, meteorPaint)
+        }
+
+        // 4. Mid-depth cosmic dust motes drifting behind the LLF-HS
+        drawCosmicDustLayer(canvas, 0, FOREGROUND_DUST_START, energy)
+    }
+
+    private fun drawCosmicDustLayer(canvas: Canvas, fromIdx: Int, toIdx: Int, energy: Float) {
+        val boost = (0.75f + 0.35f * energy).coerceIn(0.7f, 1.35f)
+        for (i in fromIdx until toIdx) {
+            val d = dustDepth[i]
+            val dx = dustX[i] + parallaxX * (0.4f + d * 1.1f)
+            val dy = dustY[i] + parallaxY * (0.4f + d * 1.1f)
+            val pulse = 0.5f + 0.5f * sin(animTimeSec * 1.4f + dustPhase[i])
+            val col = dustColor[i]
+            val a = ((28f + 56f * pulse) * boost).toInt().coerceIn(10, 145)
+            val r = dustR[i]
+
+            dustPaint.color = Color.argb((a * 0.32f).toInt(), Color.red(col), Color.green(col), Color.blue(col))
+            canvas.drawCircle(dx, dy, r * 2.5f, dustPaint)
+
+            dustPaint.color = Color.argb(a, Color.red(col), Color.green(col), Color.blue(col))
+            canvas.drawCircle(dx, dy, r * 0.85f, dustPaint)
+        }
+    }
+
     private fun updateLegKinematics(dtMs: Long): Boolean {
         val h = (dtMs.coerceAtMost(32L) * 0.0005f) // 2 stable sub-steps
         var moving = false
+        val t = animTimeSec
         for (l in 0 until LEG_COUNT) {
             var a = legAngle[l]
             var av = legAngVel[l]
@@ -252,6 +804,12 @@ class ArmedOrbView(context: Context) : View(context) {
             legFlex[l] = f
             legFlexVel[l] = fv
 
+            // Weightless zero-gravity buoyancy undulation layered gently beneath spring reflexes
+            val sideSign = if (l < 4) -1f else 1f
+            val legIdxOnSide = l % 4
+            val floatAng = sideSign * sin(t * 1.12f + legIdxOnSide * 0.92f) * 0.062f
+            val floatFlex = cos(t * 0.88f + legIdxOnSide * 1.15f) * 0.048f
+
             val base = l * JOINTS_PER_LEG
             val rx = baseLegX[base]
             val ry = baseLegY[base]
@@ -260,8 +818,8 @@ class ArmedOrbView(context: Context) : View(context) {
             for (j in 1 until JOINTS_PER_LEG) {
                 val dx = baseLegX[base + j] - rx
                 val dy = baseLegY[base + j] - ry
-                val jAng = a * (0.55f + 0.32f * j)
-                val ext = 1f + f * (0.28f * j)
+                val jAng = (a + floatAng) * (0.55f + 0.32f * j)
+                val ext = 1f + (f + floatFlex) * (0.28f * j)
                 val c = cos(jAng)
                 val s = sin(jAng)
                 legX[base + j] = rx + (dx * c - dy * s) * ext
@@ -361,11 +919,18 @@ class ArmedOrbView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         if (scale <= 0f) return
+        if (milkyWayBitmap == null && viewW > 0 && viewH > 0) {
+            rebuildMilkyWayBackdrop(viewW, viewH)
+        }
+
         val now = SystemClock.uptimeMillis()
         val dt = if (lastFrameMs == 0L) 16L else (now - lastFrameMs).coerceAtMost(48L)
         lastFrameMs = now
+        val dtSec = dt * 0.001f
 
-        val legsMoving = updateLegKinematics(dt)
+        updateFloatingPose(dtSec)
+        updateSpaceMotion(dtSec, now)
+        updateLegKinematics(dt)
 
         val burstProg = if (burstStartMs == 0L) 1f else ((now - burstStartMs) / BURST_MS).coerceIn(0f, 1f)
         if (burstProg >= 1f) burstStartMs = 0L
@@ -409,15 +974,25 @@ class ArmedOrbView(context: Context) : View(context) {
             }
         }
 
-        val dim = if (mode == Mode.OFF && burst <= 0f && !charging) 0.38f else 1f
+        val dim = if (mode == Mode.OFF && burst <= 0f && !charging) 0.48f else 1f
         val energy = (0.35f + flashEnergy * 0.65f + burst * 0.55f + charge * 0.35f).coerceIn(0f, 1.4f)
 
+        // 0. Immersive Milky Way background, twinkling parallax stars, meteors, and deep dust
+        drawMilkyWayBackground(canvas, now, energy, burst)
+
+        // Floating LLF-HS transform in zero-gravity space
+        canvas.save()
+        canvas.translate(cx + floatX, cy + floatY)
+        canvas.rotate(floatRotDeg)
+        canvas.scale(floatScale, floatScale)
+        canvas.translate(-cx, -cy)
+
         // 1. Ambient electric halo behind brain & legs
-        haloPaint.alpha = (255f * dim * (0.48f + 0.42f * energy)).toInt().coerceIn(0, 255)
-        canvas.drawCircle(cx, cy, scale * (1.28f + 0.14f * flashEnergy + 0.16f * burst), haloPaint)
+        haloPaint.alpha = (255f * dim * (0.50f + 0.42f * energy)).toInt().coerceIn(0, 255)
+        canvas.drawCircle(cx, cy, scale * (1.36f + 0.14f * flashEnergy + 0.18f * burst), haloPaint)
 
         // 2. Subtle electric plasma fill inside brain hemispheres
-        brainFillPaint.alpha = (dim * (34f + 56f * flashEnergy + 70f * burst)).toInt().coerceIn(0, 220)
+        brainFillPaint.alpha = (dim * (38f + 58f * flashEnergy + 72f * burst)).toInt().coerceIn(0, 225)
         canvas.drawPath(brainOutlinePath, brainFillPaint)
 
         // 3. Articulated Condylostylus legs (3 tapered stroke tiers with neon bloom + white-hot core)
@@ -444,7 +1019,6 @@ class ArmedOrbView(context: Context) : View(context) {
         }
 
         // 6. Active bare-metal lightning arcs crackling across brain, fissure, and all 8 legs
-        var anyAlive = false
         for (i in 0 until BOLT_POOL_SIZE) {
             val b = bolts[i]
             if (b.birthMs == 0L) continue
@@ -453,9 +1027,7 @@ class ArmedOrbView(context: Context) : View(context) {
                 b.birthMs = 0L
                 continue
             }
-            anyAlive = true
             val t = age.toFloat() / b.lifeMs.toFloat()
-            // Sharp electrical strobe envelope: instant white peak, jagged flicker, fast decay.
             val flicker = if ((age / 14L) % 2L == 0L) 1f else 0.72f
             val alphaNorm = (1f - t * t) * b.intensity * flicker * dim
             val wBase = b.widthScale * density
@@ -473,7 +1045,12 @@ class ArmedOrbView(context: Context) : View(context) {
             canvas.drawPath(b.path, boltCorePaint)
         }
 
-        if (active || anyAlive || legsMoving) {
+        canvas.restore()
+
+        // 7. Foreground stardust motes drifting in front of the floating LLF-HS for true depth
+        drawCosmicDustLayer(canvas, FOREGROUND_DUST_START, DUST_COUNT, energy)
+
+        if (isAttachedToWindow && isWindowVisible) {
             postInvalidateOnAnimation()
         } else {
             lastFrameMs = 0L
@@ -502,7 +1079,6 @@ class ArmedOrbView(context: Context) : View(context) {
     }
 
     private fun spawnFullDischargeStorm(now: Long) {
-        // Blast lightning simultaneously down the central fissure and every leg.
         spawnFissureBolt(bolts[0], now, 1.0f, true)
         for (l in 0 until LEG_COUNT) {
             spawnLegBolt(bolts[1 + l], l, now, 1.0f, true)
@@ -560,14 +1136,12 @@ class ArmedOrbView(context: Context) : View(context) {
         bolt.whiteHot = hot
 
         if (nextFloat() < 0.55f) {
-            // Vertical central fissure crackle
             val x0 = cx + nextRange(-0.08f, 0.08f) * scale
             val y0 = cy + nextRange(-0.48f, -0.32f) * scale
             val x1 = cx + nextRange(-0.08f, 0.08f) * scale
             val y1 = cy + nextRange(0.32f, 0.48f) * scale
             appendJagged8(bolt.path, x0, y0, x1, y1, 0.095f * scale, true, addFork = true)
         } else {
-            // Cross-hemisphere cortical lightning arc
             val side = if (nextFloat() < 0.5f) -1f else 1f
             val x0 = cx + side * nextRange(0.02f, 0.40f) * scale
             val y0 = cy + nextRange(-0.36f, 0.34f) * scale
@@ -585,7 +1159,6 @@ class ArmedOrbView(context: Context) : View(context) {
         bolt.widthScale = if (hot) 1.2f else 0.92f
         bolt.whiteHot = hot
 
-        // Subtle electric voltage twitch on the struck leg.
         val jolt = if (hot) 4.8f else 2.4f
         legAngVel[legIdx] = (legAngVel[legIdx] + (nextFloat() * 2f - 1f) * jolt).coerceIn(-34f, 34f)
         legFlexVel[legIdx] = (legFlexVel[legIdx] + (nextFloat() * 2f - 1f) * (jolt * 0.45f)).coerceIn(-16f, 16f)
@@ -612,13 +1185,11 @@ class ArmedOrbView(context: Context) : View(context) {
         val sy = legY[base + jIdx]
 
         if (nextFloat() < 0.45f) {
-            // Arc snapping between brain perimeter and leg knee
             val side = if (legIdx < 4) -1f else 1f
             val bx = cx + side * nextRange(0.20f, 0.43f) * scale
             val by = cy + nextRange(-0.34f, 0.36f) * scale
             appendJagged4(bolt.path, bx, by, sx, sy, 0.075f * scale, true, addFork = true)
         } else {
-            // Wild corona discharge tendril snapping outward into space
             val dx = sx - cx
             val dy = sy - cy
             val len = hypot(dx, dy).coerceAtLeast(1f)
@@ -710,6 +1281,25 @@ class ArmedOrbView(context: Context) : View(context) {
         path.lineTo(e1x, e1y)
     }
 
+    private fun toLocalOrbPoint(sx: Float, sy: Float) {
+        val dx = sx - (cx + floatX)
+        val dy = sy - (cy + floatY)
+        val rad = (-floatRotDeg * PI / 180.0).toFloat()
+        val c = cos(rad)
+        val s = sin(rad)
+        val invScale = 1f / floatScale.coerceAtLeast(0.5f)
+        localPt[0] = cx + (dx * c - dy * s) * invScale
+        localPt[1] = cy + (dx * s + dy * c) * invScale
+    }
+
+    private fun updatePanTarget(sx: Float, sy: Float) {
+        val maxPan = min(viewW, viewH) * 0.065f
+        if (viewW > 0 && viewH > 0) {
+            targetPanX = ((sx - cx) / (viewW * 0.5f)).coerceIn(-1f, 1f) * -maxPan
+            targetPanY = ((sy - cy) / (viewH * 0.5f)).coerceIn(-1f, 1f) * -maxPan
+        }
+    }
+
     private fun nextRand(): Int {
         var x = rngState
         x = x xor (x shl 13)
@@ -727,34 +1317,53 @@ class ArmedOrbView(context: Context) : View(context) {
         val now = SystemClock.uptimeMillis()
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (hypot(event.x - cx, event.y - cy) > scale * 1.65f) return false
-                charging = true
-                touchX = event.x
-                touchY = event.y
-                lastMoveKickX = touchX
-                lastMoveKickY = touchY
-                triggerSurge(now, 0.85f)
-                kickLegsFromTouch(touchX, touchY, 1.0f, now)
-                invalidate()
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (!charging) return false
-                touchX = event.x
-                touchY = event.y
-                if (hypot(touchX - lastMoveKickX, touchY - lastMoveKickY) >= 12f * density) {
-                    lastMoveKickX = touchX
-                    lastMoveKickY = touchY
-                    triggerSurge(now, 0.65f)
-                    kickLegsFromTouch(touchX, touchY, 0.75f, now)
+                toLocalOrbPoint(event.x, event.y)
+                val lx = localPt[0]
+                val ly = localPt[1]
+                updatePanTarget(event.x, event.y)
+                if (hypot(lx - cx, ly - cy) <= scale * 1.75f) {
+                    charging = true
+                    skyPanning = true
+                    touchX = lx
+                    touchY = ly
+                    lastMoveKickX = lx
+                    lastMoveKickY = ly
+                    triggerSurge(now, 0.85f)
+                    kickLegsFromTouch(lx, ly, 1.0f, now)
+                    invalidate()
+                } else {
+                    charging = false
+                    skyPanning = true
                     invalidate()
                 }
             }
+            MotionEvent.ACTION_MOVE -> {
+                if (!charging && !skyPanning) return false
+                updatePanTarget(event.x, event.y)
+                if (charging) {
+                    toLocalOrbPoint(event.x, event.y)
+                    touchX = localPt[0]
+                    touchY = localPt[1]
+                    if (hypot(touchX - lastMoveKickX, touchY - lastMoveKickY) >= 12f * density) {
+                        lastMoveKickX = touchX
+                        lastMoveKickY = touchY
+                        triggerSurge(now, 0.65f)
+                        kickLegsFromTouch(touchX, touchY, 0.75f, now)
+                        invalidate()
+                    }
+                }
+            }
             MotionEvent.ACTION_UP -> {
+                val wasCharging = charging
                 charging = false
-                performClick()
+                skyPanning = false
+                if (wasCharging) {
+                    performClick()
+                }
             }
             MotionEvent.ACTION_CANCEL -> {
                 charging = false
+                skyPanning = false
                 invalidate()
             }
         }
@@ -774,6 +1383,12 @@ class ArmedOrbView(context: Context) : View(context) {
         const val SPRING_K_ANG = 540f
         const val SPRING_K_FLEX = 640f
         const val SPRING_DAMP = 14f
+
+        const val BACKDROP_OVERSCAN = 1.18f
+        const val LIVE_STAR_COUNT = 110
+        const val DUST_COUNT = 28
+        const val FOREGROUND_DUST_START = 16
+        const val METEOR_COUNT = 2
 
         // Normalized positive-side (x, y) joint coordinates for 4 articulated Condylostylus legs (mirrored left/right).
         val LEG_TEMPLATES = arrayOf(
