@@ -71,51 +71,53 @@ object WorkflowDisambiguator {
      * Queries PackageManager directly for all launchable apps and keeps duplicate-named apps
      * (e.g., 3 apps all named "Calculator") as distinct entries so Gemini can disambiguate them.
      */
-    fun listInstalledLauncherApps(ctx: Context, limit: Int = 180, forceRefresh: Boolean = false): String {
-        val now = SystemClock.elapsedRealtime()
-        if (!forceRefresh && cachedLauncherApps.isNotEmpty() && (now - cachedLauncherAppsAtMs) < 300_000L) {
-            return cachedLauncherApps
-        }
+    private fun queryLauncherApps(ctx: Context): LinkedHashMap<String, String> {
         val pm = ctx.packageManager
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val activities = runCatching {
             pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
         }.getOrNull().orEmpty()
-        if (activities.isEmpty()) return ""
-
-        val seenPkgs = LinkedHashSet<String>(activities.size)
-        val rows = ArrayList<Pair<String, String>>(activities.size)
-        val labelCounts = HashMap<String, Int>()
-
+        val apps = LinkedHashMap<String, String>(activities.size)
         for (ri in activities) {
             val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
-            if (pkg.isEmpty() || pkg == ctx.packageName || !seenPkgs.add(pkg)) continue
+            if (pkg.isEmpty() || pkg == ctx.packageName || apps.containsKey(pkg)) continue
             val rawLabel = runCatching { ri.loadLabel(pm)?.toString() }.getOrNull().orEmpty().trim()
-            val label = rawLabel.lowercase(Locale.US).ifBlank { pkg.substringAfterLast('.') }
-            rows.add(label to pkg)
-            labelCounts[label] = (labelCounts[label] ?: 0) + 1
+                .ifBlank { pkg.substringAfterLast('.') }
+            apps[pkg] = rawLabel
+        }
+        return apps
+    }
+
+    private fun formatDisambiguatedLabel(label: String, pkg: String, isDuplicate: Boolean): String {
+        if (!isDuplicate) return label
+        val low = label.lowercase(Locale.US)
+        val hint = pkg.split('.')
+            .firstOrNull { seg ->
+                val s = seg.lowercase(Locale.US)
+                s.length >= 2 && s !in GENERIC_PKG_SEGMENTS && s != low
+            }
+            ?: pkg.substringAfterLast('.')
+        return "$label ($hint)"
+    }
+
+    fun listInstalledLauncherApps(ctx: Context, limit: Int = 180, forceRefresh: Boolean = false): String {
+        val now = SystemClock.elapsedRealtime()
+        if (!forceRefresh && cachedLauncherApps.isNotEmpty() && (now - cachedLauncherAppsAtMs) < 300_000L) {
+            return cachedLauncherApps
+        }
+        val apps = queryLauncherApps(ctx)
+        if (apps.isEmpty()) return ""
+
+        val labelCounts = HashMap<String, Int>(apps.size)
+        for (raw in apps.values) {
+            val low = raw.lowercase(Locale.US)
+            labelCounts[low] = (labelCounts[low] ?: 0) + 1
         }
 
-        val sb = StringBuilder(rows.size * 34)
-        var added = 0
-        for ((label, pkg) in rows) {
-            if (added >= limit) break
-            if (added > 0) sb.append(", ")
-            val displayLabel = if ((labelCounts[label] ?: 0) > 1) {
-                val hint = pkg.split('.')
-                    .firstOrNull { seg ->
-                        val low = seg.lowercase(Locale.US)
-                        low.length >= 2 && low !in GENERIC_PKG_SEGMENTS && low != label
-                    }
-                    ?: pkg.substringAfterLast('.')
-                "$label ($hint)"
-            } else {
-                label
-            }
-            sb.append(displayLabel).append('=').append(pkg)
-            added++
+        val built = apps.entries.take(limit).joinToString(", ") { (pkg, raw) ->
+            val low = raw.lowercase(Locale.US)
+            "${formatDisambiguatedLabel(low, pkg, (labelCounts[low] ?: 0) > 1)}=$pkg"
         }
-        val built = sb.toString()
         cachedLauncherApps = built
         cachedLauncherAppsAtMs = now
         return built
@@ -137,16 +139,8 @@ object WorkflowDisambiguator {
     @Volatile private var lastSigCheckAtMs: Long = 0L
 
     private fun computeLauncherSignature(ctx: Context): Int {
-        val pm = ctx.packageManager
-        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val activities = runCatching {
-            pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
-        }.getOrNull().orEmpty()
+        val pkgs = queryLauncherApps(ctx).keys.sorted()
         var h = 17
-        val pkgs = activities.mapNotNull { it.activityInfo?.packageName?.trim() }
-            .filter { it.isNotEmpty() && it != ctx.packageName }
-            .distinct()
-            .sorted()
         for (p in pkgs) h = h * 31 + p.hashCode()
         return h * 31 + pkgs.size
     }
@@ -200,37 +194,16 @@ object WorkflowDisambiguator {
             return cachedAmbigGroupsLine
         }
         val pm = ctx.packageManager
-        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val activities = runCatching {
-            pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
-        }.getOrNull().orEmpty()
-
-        val pkgToRawLabel = LinkedHashMap<String, String>(activities.size)
-        val labelCounts = HashMap<String, Int>()
-        for (ri in activities) {
-            val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
-            if (pkg.isEmpty() || pkg == ctx.packageName || pkgToRawLabel.containsKey(pkg)) continue
-            val rawLabel = runCatching { ri.loadLabel(pm)?.toString() }.getOrNull().orEmpty().trim()
-                .ifBlank { pkg.substringAfterLast('.') }
-            pkgToRawLabel[pkg] = rawLabel
-            val low = rawLabel.lowercase(Locale.US)
+        val pkgToRawLabel = queryLauncherApps(ctx)
+        val labelCounts = HashMap<String, Int>(pkgToRawLabel.size)
+        for (raw in pkgToRawLabel.values) {
+            val low = raw.lowercase(Locale.US)
             labelCounts[low] = (labelCounts[low] ?: 0) + 1
         }
 
         fun displayName(pkg: String): String {
             val raw = pkgToRawLabel[pkg] ?: pkg.substringAfterLast('.')
-            val low = raw.lowercase(Locale.US)
-            return if ((labelCounts[low] ?: 0) > 1) {
-                val hint = pkg.split('.')
-                    .firstOrNull { seg ->
-                        val s = seg.lowercase(Locale.US)
-                        s.length >= 2 && s !in GENERIC_PKG_SEGMENTS && s != low
-                    }
-                    ?: pkg.substringAfterLast('.')
-                "$raw ($hint)"
-            } else {
-                raw
-            }
+            return formatDisambiguatedLabel(raw, pkg, (labelCounts[raw.lowercase(Locale.US)] ?: 0) > 1)
         }
 
         val groups = LinkedHashMap<String, LinkedHashSet<String>>()
@@ -320,14 +293,14 @@ object WorkflowDisambiguator {
         "samsung internet", "via", "kiwi", "uc browser", "tor", "vivaldi", "browser"
     )
 
-    fun hasMultipleBrowsersCached(ctx: Context): Boolean {
-        cachedHasMultipleBrowsers?.let { return it }
-        val fromRegistry = CommandRegistry.installedAppLabels.entries.count { (label, pkg) ->
+    private fun hasMultipleBrowsersFromRegistry(): Boolean =
+        CommandRegistry.installedAppLabels.entries.count { (label, pkg) ->
             val low = "$label $pkg".lowercase(Locale.US)
             KNOWN_BROWSER_HINTS.any { low.contains(it) }
-        }
-        return fromRegistry >= 2
-    }
+        } >= 2
+
+    fun hasMultipleBrowsersCached(ctx: Context): Boolean =
+        cachedHasMultipleBrowsers ?: hasMultipleBrowsersFromRegistry()
 
     fun hasMultipleBrowsers(ctx: Context): Boolean {
         cachedHasMultipleBrowsers?.let { return it }
@@ -338,15 +311,7 @@ object WorkflowDisambiguator {
                 .distinct()
                 .size
         }.getOrDefault(0)
-        val result = if (fromPm >= 2) {
-            true
-        } else {
-            val fromRegistry = CommandRegistry.installedAppLabels.entries.count { (label, pkg) ->
-                val low = "$label $pkg".lowercase(Locale.US)
-                KNOWN_BROWSER_HINTS.any { low.contains(it) }
-            }
-            fromRegistry >= 2
-        }
+        val result = fromPm >= 2 || hasMultipleBrowsersFromRegistry()
         cachedHasMultipleBrowsers = result
         return result
     }

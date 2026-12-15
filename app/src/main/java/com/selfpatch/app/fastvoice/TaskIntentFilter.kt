@@ -71,30 +71,18 @@ object TaskIntentFilter {
      */
     fun isLikelyTask(ctx: Context, raw: String): Boolean {
         val norm = TwoStepVoiceMatcher.normalizeSpoken(raw)
-        if (norm.length < 4) return false
+        if (norm.length < 3) return false
         val words = norm.split(' ').filter { it.isNotEmpty() }
-        if (words.size < 2 || words.size > 11) return false
+        if (words.isEmpty() || words.size > 16) return false
 
-        var hasVerb = false
-        var hasAppOrTarget = false
+        if (words.any { it in ACTION_VERBS }) return true
 
         val installedLabels = CommandRegistry.installedAppLabels.keys
-        for (w in words) {
-            if (ACTION_VERBS.contains(w)) hasVerb = true
-            if (COMMON_APP_WORDS.contains(w)) hasAppOrTarget = true
+        val hasAppOrTarget = words.any { w ->
+            w in COMMON_APP_WORDS || (w.length >= 4 && installedLabels.any {
+                it == w || it.startsWith("$w ") || it.endsWith(" $w")
+            })
         }
-        if (!hasAppOrTarget && installedLabels.isNotEmpty()) {
-            for (w in words) {
-                if (w.length >= 4 && installedLabels.any { it == w || it.startsWith("$w ") || it.endsWith(" $w") }) {
-                    hasAppOrTarget = true
-                    break
-                }
-            }
-        }
-
-        // Strong rule: require an action verb, OR an explicit app name + at least one companion word
-        if (hasVerb) return true
-        if (hasAppOrTarget && words.size in 2..6) return true
-        return false
+        return hasAppOrTarget && words.size <= 6
     }
 }

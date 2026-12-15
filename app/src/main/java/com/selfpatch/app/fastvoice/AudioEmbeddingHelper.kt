@@ -520,7 +520,7 @@ class FastSpeechVad(
     private val sampleRate: Int = AudioEmbeddingHelper.SAMPLE_RATE,
     private val frameSamples: Int = 320 // 20ms per frame
 ) {
-    private val minSpeechFrames = 14        // 280ms
+    private val minSpeechFrames = 10        // 200ms (catches short 1-word commands cleanly)
     private val maxSpeechFrames = 80        // 1600ms
     private val silenceHangoverFrames = 5   // 100ms hangover -> ~90-130ms total dispatch
     private val preRollFrames = 4           // 80ms pre-roll preserves initial consonants
@@ -558,19 +558,13 @@ class FastSpeechVad(
 
     fun processFrame(frame: ShortArray): ShortArray? {
         var sumSq = 0.0
-        var zc = 0
-        var prev = frame[0].toInt()
-        for (i in frame.indices) {
-            val s = frame[i].toInt()
+        for (s in frame) {
             val f = s / 32768.0
             sumSq += f * f
-            if ((s >= 0) != (prev >= 0)) zc++
-            prev = s
         }
         val rms = sqrt(sumSq / frame.size).toFloat()
-        val zcr = zc.toFloat() / frame.size
-        val thresh = maxOf(0.022f, noiseRms * 2.5f)
-        val isSpeech = rms > thresh && zcr in 0.015f..0.42f
+        val thresh = maxOf(0.020f, noiseRms * 2.3f)
+        val isSpeech = rms > thresh
 
         if (!inSpeech) {
             if (!isSpeech) {
