@@ -5,8 +5,11 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val verCode = (project.findProperty("verCode") as String?)?.toIntOrNull() ?: 2
+val verCode = (project.findProperty("verCode") as String?)?.toIntOrNull() ?: (System.currentTimeMillis() / 60000L).toInt()
 val verName = (project.findProperty("verName") as String?) ?: "2.0.0-fastvoice"
+val buildCommitSha = (project.findProperty("buildCommitSha") as String?)?.trim()
+    ?: System.getenv("GITHUB_SHA")?.trim()
+    ?: ""
 
 val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
@@ -28,6 +31,8 @@ android {
         versionCode = verCode
         versionName = verName
         buildConfigField("String", "GEMINI_API_KEY", "\"$localGeminiKey\"")
+        buildConfigField("String", "BUILD_COMMIT_SHA", "\"$buildCommitSha\"")
+        buildConfigField("String", "CLOUD_UPDATE_REPO", "\"selfpatch-apk\"")
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -52,6 +57,9 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            if (file("dev-signing.jks").exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

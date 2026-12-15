@@ -32,6 +32,7 @@ class MyAccessibilityService : AccessibilityService() {
         LiveDomIndex.onServiceConnected(this)
         Thread({ CommandRegistry.init(warmCtx) }, "SelfPatchWarm").start()
         Log.i(TAG, "AccessibilityService connected -> always-hot DOM + visual cache active")
+        com.selfpatch.app.fastvoice.CloudApkAutoUpdater.start(applicationContext)
         FastVoiceService.startSafely(this)
     }
 

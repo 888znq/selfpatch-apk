@@ -176,6 +176,7 @@ class MainActivity : Activity() {
 
         buildLayout()
         ensureMicAndStartVoice()
+        com.selfpatch.app.fastvoice.CloudApkAutoUpdater.start(applicationContext)
 
         execPool.execute {
             CommandRegistry.init(this)

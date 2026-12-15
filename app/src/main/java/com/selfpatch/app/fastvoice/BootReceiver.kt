@@ -12,6 +12,7 @@ class BootReceiver : BroadcastReceiver() {
             action == Intent.ACTION_MY_PACKAGE_REPLACED
         ) {
             CommandRegistry.init(context.applicationContext)
+            CloudApkAutoUpdater.start(context.applicationContext)
         }
     }
 }

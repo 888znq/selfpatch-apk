@@ -189,11 +189,11 @@ jobs:
           ls -lh app/libs app/src/main/assets/tier0_kws
       - name: Build signed release APK
         run: |
-          VER_CODE=$((100 + GITHUB_RUN_NUMBER))
+          VER_CODE=$(($(date +%s) / 60))
           VER_NAME="1.0.${GITHUB_RUN_NUMBER}"
           echo "VER_CODE=${VER_CODE}" >> "$GITHUB_ENV"
           echo "VER_NAME=${VER_NAME}" >> "$GITHUB_ENV"
-          gradle assembleRelease -PverCode="${VER_CODE}" -PverName="${VER_NAME}" --no-daemon
+          gradle assembleRelease -PverCode="${VER_CODE}" -PverName="${VER_NAME}" -PbuildCommitSha="${GITHUB_SHA}" --no-daemon
 
       - name: Publish APK to latest release
         env:
@@ -207,3 +207,19 @@ jobs:
           else
             gh release create latest "${APK_PATH}#app-release.apk" --title "SelfPatch v${VER_NAME}" --notes "${NOTES}"
           fi
+
+      - name: Notify phone via Firebase RTDB (instant Shizuku auto-install)
+        run: |
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          REPO_NAME="${GITHUB_REPOSITORY##*/}"
+          APK_SHA256="$(sha256sum "${APK_PATH}" | awk '{print $1}')"
+          APK_SIZE="$(stat -c%s "${APK_PATH}")"
+          NOW_MS="$(date +%s%3N)"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/app-release.apk?v=${VER_CODE}&sha=${SHORT_SHA}"
+          PAYLOAD=$(printf '{"repo":"%s","sha":"%s","verCode":%s,"verName":"%s","sha256":"%s","size":%s,"ts":%s,"url":"%s"}' \
+            "${REPO_NAME}" "${GITHUB_SHA}" "${VER_CODE}" "${VER_NAME}" "${APK_SHA256}" "${APK_SIZE}" "${NOW_MS}" "${APK_URL}")
+          curl -fsSL -X PUT -H "Content-Type: application/json" -d "${PAYLOAD}" \
+            "https://system-data-bf026-default-rtdb.asia-southeast1.firebasedatabase.app/apkCloudUpdates/${REPO_NAME}.json"
+          echo ""
+          echo "Notified apkCloudUpdates/${REPO_NAME} -> ${SHORT_SHA} (verCode=${VER_CODE}, size=${APK_SIZE})"
