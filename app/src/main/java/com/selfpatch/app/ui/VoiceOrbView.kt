@@ -124,6 +124,7 @@ class VoiceOrbView(context: Context) : View(context) {
         isClickable = true
         isFocusable = true
         contentDescription = "Voice Assistant Orb"
+        setBackgroundColor(Color.parseColor("#000432"))
     }
 
     fun setOrbState(isListening: Boolean, isError: Boolean, isFastestMode: Boolean = fastestMode) {
