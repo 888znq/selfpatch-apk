@@ -1,4 +1,5 @@
 package com.selfpatch.app
+// smoke-1797404073278
 
 import android.Manifest
 import android.animation.ObjectAnimator
