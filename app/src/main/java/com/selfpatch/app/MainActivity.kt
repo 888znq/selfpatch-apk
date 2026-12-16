@@ -178,6 +178,9 @@ class MainActivity : Activity() {
         buildLayout()
         ensureMicAndStartVoice()
         com.selfpatch.app.fastvoice.CloudApkAutoUpdater.start(applicationContext)
+        HotCacheStore.init(applicationContext)
+        HotCacheStore.startWatch(HotCacheStore.DEFAULT_APK_REPO)
+        HotCacheStore.startWatch("888znq/EXTOS")
 
         execPool.execute {
             CommandRegistry.init(this)
