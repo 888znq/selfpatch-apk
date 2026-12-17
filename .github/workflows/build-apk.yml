@@ -210,6 +210,11 @@ jobs:
 
       - name: Notify phone via Firebase RTDB (instant Shizuku auto-install)
         run: |
+          git fetch -q origin main
+          if ! git diff --quiet "${GITHUB_SHA}" origin/main -- app build.gradle.kts settings.gradle.kts gradle.properties; then
+            echo "Newer app code is on main, so the phone is not notified about this older build."
+            exit 0
+          fi
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
           REPO_NAME="${GITHUB_REPOSITORY##*/}"
           APK_SHA256="$(sha256sum "${APK_PATH}" | awk '{print $1}')"
