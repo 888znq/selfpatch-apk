@@ -1,7 +1,31 @@
 package com.selfpatch.app.fastvoice
 
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.Gravity
+import android.webkit.CookieManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.Toast
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONTokener
 import android.os.Build
 import android.util.Log
 import com.selfpatch.app.BuildConfig
@@ -333,5 +357,386 @@ object CloudApkAutoUpdater {
             p.waitFor(3, TimeUnit.SECONDS)
             true
         }.getOrDefault(true)
+    }
+}
+
+class AiPatchActivity : Activity() {
+
+    companion object {
+        private const val REPO = "888znq/selfpatch-apk"
+        private const val PREFS = "ai_patch"
+
+        fun attach(host: Activity) {
+            val dp = host.resources.displayMetrics.density
+            val button = Button(host).apply {
+                text = "AI PATCH"
+                setOnClickListener { host.startActivity(Intent(host, AiPatchActivity::class.java)) }
+            }
+            val lp = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            )
+            lp.setMargins(0, 0, (12 * dp).toInt(), (72 * dp).toInt())
+            host.addContentView(button, lp)
+
+            val prefs = host.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val from = prefs.getString("reopen_from", null)
+            if (from != null && from != BuildConfig.BUILD_COMMIT_SHA) {
+                prefs.edit().remove("reopen_from").apply()
+                host.startActivity(Intent(host, AiPatchActivity::class.java))
+            }
+        }
+    }
+
+    private val eq = "=".repeat(3)
+    private val pullStart = "${eq}PULL$eq"
+    private val pullEnd = "${eq}END_PULL$eq"
+    private val splitMark = "${eq}SPLIT$eq"
+    private val blockMark = "${eq}BLOCK$eq"
+    private val deleteMark = "${eq}DELETE$eq"
+    private val endMark = "${eq}END_PATCH$eq"
+    private val fileTag = "=".repeat(4) + " FILE: "
+    private val fileTail = " " + "=".repeat(4)
+
+    private val hosts = setOf("claude.ai", "chatgpt.com", "gemini.google.com")
+    private val codeExt = listOf(".kt", ".kts", ".xml", ".js", ".html", ".css", ".json", ".yml", ".properties")
+    private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
+    private val http by lazy { OkHttpClient.Builder().callTimeout(60, TimeUnit.SECONDS).build() }
+    private val ui = Handler(Looper.getMainLooper())
+    private val blobCache = HashMap<String, String>()
+    private lateinit var web: WebView
+    private var auto = true
+    private var lastSig = ""
+    @Volatile private var busy = false
+
+    private val readJs = """
+        (function(){
+          var L=['.font-claude-response','.font-claude-message','[data-message-author-role="assistant"]','message-content','.model-response-text'];
+          var els=[];
+          for(var i=0;i<L.length;i++){els=document.querySelectorAll(L[i]);if(els.length)break;}
+          if(!els.length)return null;
+          var el=els[els.length-1];
+          var nodes=el.querySelectorAll('pre code');
+          if(!nodes.length)nodes=el.querySelectorAll('pre');
+          var codes=[].map.call(nodes,function(n){return n.textContent;});
+          var stop=document.querySelector('button[aria-label="Stop response"],button[aria-label="Stop Response"],button[data-testid="stop-button"]');
+          return JSON.stringify({text:el.innerText,codes:codes,busy:!!stop,n:els.length});
+        })()
+    """.trimIndent()
+
+    private val sendJs = """
+        function(t){
+          var el=document.querySelector('div.ProseMirror[contenteditable="true"],#prompt-textarea,rich-textarea div.ql-editor,[contenteditable="true"][role="textbox"]');
+          if(!el)return 'noinput';
+          el.focus();
+          document.execCommand('selectAll',false,null);
+          document.execCommand('insertText',false,t);
+          setTimeout(function(){
+            var b=document.querySelector('button[aria-label="Send message"],button[aria-label="Send Message"],button[data-testid="send-button"],button[aria-label="Send prompt"]');
+            if(b&&!b.disabled)b.click();
+          },900);
+          return 'ok';
+        }
+    """.trimIndent()
+
+    private val poll = object : Runnable {
+        override fun run() {
+            val host = Uri.parse(web.url ?: "").host ?: ""
+            if (auto && !busy && host in hosts) web.evaluateJavascript(readJs) { handleReply(it) }
+            ui.postDelayed(this, 2000)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        web = WebView(this)
+        web.settings.javaScriptEnabled = true
+        web.settings.domStorageEnabled = true
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+        web.webViewClient = WebViewClient()
+
+        val bar = LinearLayout(this)
+        fun add(label: String, onTap: (Button) -> Unit) {
+            val b = Button(this)
+            b.text = label
+            b.setOnClickListener { onTap(b) }
+            bar.addView(b)
+        }
+        add("Claude") { web.loadUrl("https://claude.ai/new") }
+        add("ChatGPT") { web.loadUrl("https://chatgpt.com/") }
+        add("Gemini") { web.loadUrl("https://gemini.google.com/app") }
+        add("Start session") { startSession() }
+        add("Auto: ON") { b ->
+            auto = !auto
+            b.text = if (auto) "Auto: ON" else "Auto: OFF"
+        }
+        add("GitHub key") { askToken() }
+
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.fitsSystemWindows = true
+        root.addView(HorizontalScrollView(this).apply { addView(bar) })
+        root.addView(web, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        setContentView(root)
+
+        web.loadUrl(prefs.getString("url", null) ?: "https://claude.ai/new")
+        if (token().isEmpty()) askToken()
+        ui.postDelayed(poll, 2000)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        web.url?.let { prefs.edit().putString("url", it).apply() }
+        CookieManager.getInstance().flush()
+    }
+
+    override fun onDestroy() {
+        ui.removeCallbacks(poll)
+        web.destroy()
+        super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (web.canGoBack()) web.goBack() else super.onBackPressed()
+    }
+
+    private fun token() = prefs.getString("token", "").orEmpty()
+
+    private fun askToken() {
+        val input = EditText(this)
+        input.hint = "github_pat_..."
+        input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        AlertDialog.Builder(this).setTitle("GitHub token").setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val value = input.text.toString().trim()
+                if (value.isNotEmpty()) prefs.edit().putString("token", value).apply()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun show(title: String, message: String) {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                AlertDialog.Builder(this).setTitle(title).setMessage(message).setPositiveButton("OK", null).show()
+            }
+        }
+    }
+
+    private fun work(job: () -> Unit) {
+        if (busy) return
+        busy = true
+        Thread {
+            try {
+                job()
+            } catch (t: Throwable) {
+                show("AI Patch error", t.message ?: t.toString())
+            } finally {
+                busy = false
+            }
+        }.start()
+    }
+
+    private fun gh(method: String, path: String, body: JSONObject? = null, raw: Boolean = false): String {
+        val request = Request.Builder()
+            .url("https://api.github.com/repos/$REPO$path")
+            .header("Authorization", "Bearer ${token()}")
+            .header("Accept", if (raw) "application/vnd.github.raw+json" else "application/vnd.github+json")
+            .method(method, body?.toString()?.toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(request).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("GitHub ${resp.code} on $path: ${text.take(200)}")
+            return text
+        }
+    }
+
+    private fun headSha(): String =
+        JSONObject(gh("GET", "/git/ref/heads/main")).getJSONObject("object").getString("sha")
+
+    private fun files(head: String): Map<String, String> {
+        val tree = JSONObject(gh("GET", "/git/trees/$head?recursive=1")).getJSONArray("tree")
+        val out = LinkedHashMap<String, String>()
+        for (i in 0 until tree.length()) {
+            val node = tree.getJSONObject(i)
+            val path = node.getString("path")
+            if (node.getString("type") == "blob" && codeExt.any { path.endsWith(it) }) out[path] = node.getString("sha")
+        }
+        return out
+    }
+
+    private fun blob(sha: String): String =
+        blobCache.getOrPut(sha) { gh("GET", "/git/blobs/$sha", raw = true).replace("\r\n", "\n") }
+
+    private fun send(text: String) {
+        runOnUiThread {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("ai-patch", text))
+            web.evaluateJavascript("($sendJs)(${JSONObject.quote(text)})") { result ->
+                if (!result.contains("ok")) {
+                    Toast.makeText(this, "Chat box not found. Text is copied, so paste it.", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun startSession() = work {
+        val map = files(headSha()).keys.joinToString("\n")
+        send(
+            listOf(
+                "You are patching the Android repo $REPO. Never guess existing code.",
+                "To read code, reply ONLY with one code block:",
+                "$pullStart\npath:10-80\npath#symbol\ngrep:term\n$pullEnd",
+                "To change code, reply with ONE code block:",
+                "$fileTag<path>$fileTail\n<exact unique old lines>\n$splitMark\n<new lines>",
+                "Put $blockMark between edits. Directly after the code block write $endMark on its own line.",
+                "Files:\n$map",
+                "Reply only: ready."
+            ).joinToString("\n\n")
+        )
+    }
+
+    private fun handleReply(raw: String) {
+        val reply = runCatching { JSONObject(JSONTokener(raw).nextValue() as String) }.getOrNull() ?: return
+        if (reply.optBoolean("busy")) return
+        val codes = reply.getJSONArray("codes")
+        val code = (codes.length() - 1 downTo 0)
+            .map { codes.getString(it).replace("\r\n", "\n") }
+            .firstOrNull { it.contains(pullEnd) || it.contains(fileTag) } ?: return
+        val isPull = code.contains(pullStart) && code.contains(pullEnd)
+        if (!isPull && !reply.optString("text").contains(endMark)) return
+        val sig = "${reply.optInt("n")}:${code.hashCode()}"
+        if (sig != lastSig) {
+            lastSig = sig
+            return
+        }
+        val done = prefs.getStringSet("done", emptySet()).orEmpty()
+        if (sig in done) return
+        prefs.edit().putStringSet("done", HashSet(done).apply { add(sig) }).apply()
+        if (isPull) answerPull(code) else confirmPatch(code)
+    }
+
+    private fun answerPull(code: String) = work {
+        val requests = code.substringAfter(pullStart).substringBefore(pullEnd)
+            .lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val all = files(headSha())
+        val out = StringBuilder()
+        for (req in requests) {
+            if (out.length > 30000) {
+                out.append("\n[Limit reached. Request the rest again.]")
+                break
+            }
+            out.append("\n## $req\n")
+            if (req.startsWith("grep:")) {
+                val term = req.removePrefix("grep:").trim()
+                var hits = 0
+                for ((path, sha) in all) {
+                    blob(sha).lines().forEachIndexed { i, line ->
+                        if (hits < 40 && line.contains(term, ignoreCase = true)) {
+                            out.append("$path:${i + 1}: ${line.trim().take(160)}\n")
+                            hits++
+                        }
+                    }
+                    if (hits >= 40) break
+                }
+                if (hits == 0) out.append("(no matches)\n")
+                continue
+            }
+            val range = Regex(":(\\d+)-(\\d+)$").find(req)
+            val symbol = req.substringAfter('#', "")
+            val path = when {
+                range != null -> req.substring(0, range.range.first)
+                else -> req.substringBefore('#')
+            }
+            val sha = all[path]
+            if (sha == null) {
+                out.append("(file not found)\n")
+                continue
+            }
+            val lines = blob(sha).lines()
+            var from = 1
+            var to = lines.size
+            if (range != null) {
+                from = range.groupValues[1].toInt()
+                to = range.groupValues[2].toInt()
+            } else if (symbol.isNotEmpty()) {
+                val at = lines.indexOfFirst { it.contains(symbol) }
+                if (at < 0) {
+                    out.append("(symbol not found)\n")
+                    continue
+                }
+                from = at + 1
+                to = at + 80
+            }
+            from = from.coerceIn(1, lines.size)
+            to = to.coerceIn(from, lines.size)
+            out.append("(lines $from to $to)\n")
+            out.append(lines.subList(from - 1, to).joinToString("\n").take(30000)).append('\n')
+        }
+        send(out.toString())
+    }
+
+    private fun confirmPatch(code: String) {
+        val paths = code.lines().filter { it.startsWith(fileTag) }
+            .map { it.removePrefix(fileTag).trim().trimEnd('=').trim() }.distinct()
+        AlertDialog.Builder(this).setTitle("Commit and build?").setMessage(paths.joinToString("\n"))
+            .setPositiveButton("Commit") { _, _ -> work { commit(code) } }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun commit(code: String) {
+        val head = headSha()
+        val contents = LinkedHashMap<String, String?>()
+        for (chunk in code.split(Regex("(?m)^$blockMark[ \t]*$"))) {
+            val lines = chunk.replace(endMark, "").trim('\n').lines()
+            if (lines.all { it.isBlank() }) continue
+            val headerAt = lines.indexOfFirst { it.startsWith(fileTag) }
+            if (headerAt < 0) error("A block has no file header. Nothing was committed.")
+            val path = lines[headerAt].removePrefix(fileTag).trim().trimEnd('=').trim()
+            val body = lines.drop(headerAt + 1)
+            if (body.joinToString("").trim() == deleteMark) {
+                contents[path] = null
+                continue
+            }
+            val at = body.indexOfFirst { it.trim() == splitMark }
+            if (at < 0) error("$path: split marker missing. Nothing was committed.")
+            val old = body.subList(0, at).joinToString("\n")
+            val replacement = body.subList(at + 1, body.size).joinToString("\n")
+            if (old.isBlank()) error("$path: old lines are empty. Nothing was committed.")
+            val current = if (contents.containsKey(path)) {
+                contents[path] ?: error("$path was already deleted.")
+            } else {
+                gh("GET", "/contents/$path?ref=$head", raw = true).replace("\r\n", "\n")
+            }
+            val first = current.indexOf(old)
+            if (first < 0 || current.indexOf(old, first + 1) >= 0) {
+                error("$path: old lines must match exactly once. Nothing was committed.")
+            }
+            contents[path] = current.substring(0, first) + replacement + current.substring(first + old.length)
+        }
+        if (contents.isEmpty()) error("No edits found.")
+
+        val tree = JSONArray()
+        contents.forEach { (path, text) ->
+            val node = JSONObject().put("path", path).put("mode", "100644").put("type", "blob")
+            if (text == null) node.put("sha", JSONObject.NULL) else node.put("content", text)
+            tree.put(node)
+        }
+        val baseTree = JSONObject(gh("GET", "/git/commits/$head")).getJSONObject("tree").getString("sha")
+        val newTree = JSONObject(
+            gh("POST", "/git/trees", JSONObject().put("base_tree", baseTree).put("tree", tree))
+        ).getString("sha")
+        val commitBody = JSONObject()
+            .put("message", "AI patch from phone: ${contents.keys.joinToString()}")
+            .put("tree", newTree)
+            .put("parents", JSONArray().put(head))
+        val commitSha = JSONObject(gh("POST", "/git/commits", commitBody)).getString("sha")
+        gh("PATCH", "/git/refs/heads/main", JSONObject().put("sha", commitSha))
+        prefs.edit().putString("reopen_from", BuildConfig.BUILD_COMMIT_SHA).apply()
+        show("Committed ${commitSha.take(7)}", "The build has started. The app restarts when it is installed.")
     }
 }

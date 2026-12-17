@@ -176,6 +176,7 @@ class MainActivity : Activity() {
             View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
 
         buildLayout()
+        com.selfpatch.app.fastvoice.AiPatchActivity.attach(this)
         ensureMicAndStartVoice()
         com.selfpatch.app.fastvoice.CloudApkAutoUpdater.start(applicationContext)
         HotCacheStore.init(applicationContext)
