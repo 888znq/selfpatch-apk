@@ -471,7 +471,7 @@ class AiPatchActivity : Activity() {
             auto = !auto
             b.text = if (auto) "Auto: ON" else "Auto: OFF"
         }
-        add("GitHub key") { askToken() }
+        add("GitHub key") { loadTokenFromFirebase(true) }
 
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
@@ -481,7 +481,7 @@ class AiPatchActivity : Activity() {
         setContentView(root)
 
         web.loadUrl(prefs.getString("url", null) ?: "https://claude.ai/new")
-        if (token().isEmpty()) askToken()
+        loadTokenFromFirebase(false)
         ui.postDelayed(poll, 2000)
     }
 
@@ -504,6 +504,48 @@ class AiPatchActivity : Activity() {
     }
 
     private fun token() = prefs.getString("token", "").orEmpty()
+
+    private fun loadTokenFromFirebase(askIfMissing: Boolean) {
+        Thread {
+            var found = ""
+            try {
+                val base = "https://system-data-bf026-default-rtdb.asia-southeast1.firebasedatabase.app"
+                val fetch = { path: String ->
+                    val req = Request.Builder().url(base + path).header("Cache-Control", "no-cache").build()
+                    http.newCall(req).execute().use { r -> if (r.isSuccessful) r.body?.string().orEmpty() else "" }
+                }
+                val raw = fetch("/aicompiler/gh_config.json")
+                if (raw.isNotBlank() && raw != "null") {
+                    val v = runCatching { JSONTokener(raw).nextValue() }.getOrNull()
+                    if (v is JSONObject) {
+                        for (k in listOf("token", "pat", "ghToken", "gh_token", "github_token")) {
+                            val s = v.optString(k, "").trim()
+                            if (s.isNotEmpty()) { found = s; break }
+                        }
+                    } else if (v is String) {
+                        found = v.trim()
+                    }
+                }
+                if (found.isEmpty()) {
+                    val all = fetch("/aicompiler.json")
+                    found = Regex("github_pat_[A-Za-z0-9_]{30,}|gh[pousr]_[A-Za-z0-9]{30,}").find(all)?.value.orEmpty()
+                }
+            } catch (e: Exception) {
+                Log.w("AiPatch", "firebase token fetch failed: " + e.message)
+            }
+            ui.post {
+                if (found.isNotEmpty()) {
+                    if (found != token()) {
+                        prefs.edit().putString("token", found).apply()
+                        Toast.makeText(this, "GitHub key loaded from Firebase", Toast.LENGTH_SHORT).show()
+                    }
+                } else if (askIfMissing || token().isEmpty()) {
+                    Toast.makeText(this, "No GitHub key in Firebase", Toast.LENGTH_SHORT).show()
+                    askToken()
+                }
+            }
+        }.start()
+    }
 
     private fun askToken() {
         val input = EditText(this)
