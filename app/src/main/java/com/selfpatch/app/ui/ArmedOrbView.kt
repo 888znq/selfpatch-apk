@@ -67,9 +67,9 @@ class ArmedOrbView(context: Context) : View(context) {
 
     private val density = resources.displayMetrics.density
 
-    private val electricBlue = Color.parseColor("#FF1A1A")
-    private val electricCyan = Color.parseColor("#FF5A4D")
-    private val electricCore = Color.parseColor("#FFECEA")
+    private val electricBlue = Color.parseColor("#00C853")
+    private val electricCyan = Color.parseColor("#39FF88")
+    private val electricCore = Color.parseColor("#EAFFF2")
 
     // Milky Way backdrop + live space paints (zero per-frame allocations)
     private var milkyWayBitmap: Bitmap? = null
@@ -112,7 +112,7 @@ class ArmedOrbView(context: Context) : View(context) {
     private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val brainFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#CC1122")
+        color = Color.parseColor("#0FA84E")
     }
     private val glowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -262,10 +262,10 @@ class ArmedOrbView(context: Context) : View(context) {
         haloPaint.shader = RadialGradient(
             cx, cy, scale * 1.6f,
             intArrayOf(
-                Color.argb(118, 255, 70, 60),
-                Color.argb(58, 255, 20, 20),
-                Color.argb(20, 170, 20, 40),
-                Color.argb(0, 22, 2, 4)
+                Color.argb(118, 57, 255, 136),
+                Color.argb(58, 0, 200, 83),
+                Color.argb(20, 20, 140, 80),
+                Color.argb(0, 2, 22, 10)
             ),
             floatArrayOf(0f, 0.34f, 0.68f, 1f),
             Shader.TileMode.CLAMP
@@ -274,9 +274,9 @@ class ArmedOrbView(context: Context) : View(context) {
         cosmicWashPaint.shader = RadialGradient(
             cx, cy, max(w, h) * 0.55f,
             intArrayOf(
-                Color.argb(90, 255, 70, 60),
-                Color.argb(38, 200, 30, 60),
-                Color.argb(0, 18, 2, 4)
+                Color.argb(90, 214, 70, 255),
+                Color.argb(38, 150, 40, 200),
+                Color.argb(0, 14, 2, 18)
             ),
             floatArrayOf(0f, 0.45f, 1f),
             Shader.TileMode.CLAMP
@@ -330,10 +330,10 @@ class ArmedOrbView(context: Context) : View(context) {
         p.shader = LinearGradient(
             0f, 0f, wf, hf,
             intArrayOf(
-                Color.rgb(2, 3, 14),
-                Color.rgb(6, 9, 30),
-                Color.rgb(4, 6, 22),
-                Color.rgb(1, 2, 10)
+                Color.rgb(14, 2, 18),
+                Color.rgb(32, 6, 38),
+                Color.rgb(22, 4, 28),
+                Color.rgb(9, 1, 12)
             ),
             floatArrayOf(0f, 0.38f, 0.68f, 1f),
             Shader.TileMode.CLAMP
@@ -377,9 +377,9 @@ class ArmedOrbView(context: Context) : View(context) {
             val a1 = (rr(26f, 52f) * coreProx).toInt().coerceIn(8, 70)
             val a2 = (a1 * 0.45f).toInt()
             when (i % 3) {
-                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 46, 32, 128), Color.argb(a2, 22, 18, 76))
-                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 24, 58, 138), Color.argb(a2, 12, 28, 80))
-                else -> drawNebulaPuff(x, y, rad, Color.argb(a1, 78, 30, 122), Color.argb(a2, 34, 14, 68))
+                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 118, 24, 128), Color.argb(a2, 70, 14, 78))
+                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 150, 26, 104), Color.argb(a2, 86, 14, 62))
+                else -> drawNebulaPuff(x, y, rad, Color.argb(a1, 92, 30, 140), Color.argb(a2, 48, 14, 80))
             }
         }
 
@@ -394,9 +394,9 @@ class ArmedOrbView(context: Context) : View(context) {
             val a1 = (rr(28f, 58f) * coreProx).toInt().coerceIn(10, 82)
             val a2 = (a1 * 0.42f).toInt()
             when (i % 4) {
-                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 30, 132, 198), Color.argb(a2, 14, 64, 132))
-                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 146, 66, 178), Color.argb(a2, 72, 28, 108))
-                2 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 72, 102, 212), Color.argb(a2, 30, 44, 124))
+                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 222, 48, 170), Color.argb(a2, 132, 20, 100))
+                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 166, 66, 222), Color.argb(a2, 92, 28, 138))
+                2 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 190, 80, 232), Color.argb(a2, 100, 36, 134))
                 else -> drawNebulaPuff(x, y, rad, Color.argb(a1, 196, 118, 142), Color.argb(a2, 92, 46, 86))
             }
         }
@@ -428,7 +428,7 @@ class ArmedOrbView(context: Context) : View(context) {
             if (i % 3 == 0) {
                 drawNebulaPuff(x, y, rad, Color.argb(a1, 255, 228, 182), Color.argb(a2, 168, 118, 108))
             } else {
-                drawNebulaPuff(x, y, rad, Color.argb(a1, 168, 214, 255), Color.argb(a2, 68, 104, 184))
+                drawNebulaPuff(x, y, rad, Color.argb(a1, 255, 170, 232), Color.argb(a2, 164, 64, 150))
             }
         }
 
