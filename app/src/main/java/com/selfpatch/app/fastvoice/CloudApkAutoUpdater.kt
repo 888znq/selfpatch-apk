@@ -334,6 +334,18 @@ object CloudApkAutoUpdater {
         m.invoke(null, cmd, null, null) as? Process
     }.getOrNull()
 
+    fun readShizukuFile(path: String): String? = runCatching {
+        if (!ShizukuShell.isReady()) return null
+        val p = shizukuExec(arrayOf("sh", "-c", "cat '$path' 2>/dev/null")) ?: return null
+        try {
+            val text = p.inputStream.bufferedReader().use { it.readText() }
+            p.waitFor(2, TimeUnit.SECONDS)
+            text.takeIf { it.isNotBlank() }
+        } finally {
+            runCatching { p.destroy() }
+        }
+    }.getOrNull()
+
     private fun streamBytesToShizuku(bytes: ByteArray, destPath: String, chmodMode: String): Boolean = runCatching {
         val p = shizukuExec(arrayOf("sh", "-c", "cat > '$destPath' && chmod $chmodMode '$destPath'")) ?: return false
         val errBuf = StringBuilder()
@@ -1375,7 +1387,7 @@ class AiPatchActivity : Activity() {
         gh("PATCH", "/git/refs/heads/main", JSONObject().put("sha", commitSha))
         prefs.edit().putString("reopen_from", BuildConfig.BUILD_COMMIT_SHA).apply()
 
-        setPipelineState("BUILD", 72, "Committed ${commitSha.take(7)} — waiting for Actions...", running = true)
+        setPipelineState("BUILD", 72, "Committed ${commitSha.take(7)} — waiting for Termux...", running = true)
         ui.post { Toast.makeText(this, "Committed ${commitSha.take(7)} — tracking build", Toast.LENGTH_SHORT).show() }
         watchBuildLoop(commitSha)
     }
@@ -1383,93 +1395,138 @@ class AiPatchActivity : Activity() {
     private fun watchBuildLoop(commitSha: String) {
         val gen = buildGen.incrementAndGet()
         val shortSha = commitSha.take(7)
+        val startedMs = System.currentTimeMillis()
         Thread({
-            var stepPct = 74
-            for (attempt in 1..110) {
+            var termuxClaimed = false
+            var ghStepPct = 74
+            for (attempt in 1..240) {
                 if (buildGen.get() != gen || isFinishing || isDestroyed) return@Thread
-                try {
-                    val runsObj = JSONObject(gh("GET", "/actions/runs?head_sha=$commitSha&per_page=5"))
-                    val runs = runsObj.optJSONArray("workflow_runs") ?: JSONArray()
-                    var target: JSONObject? = null
-                    for (i in 0 until runs.length()) {
-                        val r = runs.getJSONObject(i)
-                        if (r.optString("name") == WORKFLOW_NAME) {
-                            target = r
-                            break
+
+                // 1. Primary: Termux local phone-build.sh status via Shizuku
+                val localRaw = CloudApkAutoUpdater.readShizukuFile("/data/local/tmp/selfpatch-local-status.json")
+                if (localRaw != null) {
+                    val obj = runCatching { JSONObject(localRaw.trim()) }.getOrNull()
+                    if (obj != null) {
+                        val lSha = obj.optString("sha", "").trim()
+                        val lTs = obj.optLong("ts", 0L) * 1000L
+                        val lState = obj.optString("state", "")
+                        val lPct = obj.optInt("pct", 75)
+                        val lStep = obj.optString("step", lState)
+                        val lErr = obj.optString("error", "")
+                        val fresh = (lTs == 0L) || (lTs >= startedMs - 15_000L)
+                        val shaMatch = lSha.startsWith(shortSha, ignoreCase = true) || (lSha.isEmpty() && lState == "pulling" && fresh)
+                        if (fresh && shaMatch) {
+                            termuxClaimed = true
+                            when (lState) {
+                                "failed" -> {
+                                    val detail = if (lErr.isNotBlank()) "Termux build failed ($shortSha):\n$lErr" else "Termux build failed ($shortSha): $lStep"
+                                    setPipelineState("BUILD", 100, "Termux failed ($shortSha): $lStep", running = false, error = true, errDetail = detail)
+                                    return@Thread
+                                }
+                                "done" -> {
+                                    setPipelineState("LIVE", 100, "Termux · $lStep", running = false, done = true)
+                                    return@Thread
+                                }
+                                "installing" -> {
+                                    setPipelineState("LIVE", lPct.coerceIn(90, 99), "Termux · $lStep", running = true)
+                                }
+                                else -> {
+                                    setPipelineState("BUILD", lPct.coerceIn(72, 89), "Termux · $shortSha · $lStep", running = true)
+                                }
+                            }
+                            try { Thread.sleep(2500) } catch (_: InterruptedException) { return@Thread }
+                            continue
                         }
                     }
-                    if (target == null) {
-                        setPipelineState("BUILD", 72, "Queued $shortSha on GitHub Actions...", running = true)
-                    } else {
-                        val st = target.optString("status")
-                        val conc = target.optString("conclusion")
-                        val jobsUrl = target.optString("jobs_url")
-                        val htmlUrl = target.optString("html_url")
-                        if (st != "completed") {
-                            var activeStep = st
-                            if (jobsUrl.isNotEmpty()) {
-                                runCatching {
-                                    val jobs = JSONObject(gh("GET", jobsUrl)).optJSONArray("jobs")
-                                    if (jobs != null && jobs.length() > 0) {
-                                        val steps = jobs.getJSONObject(0).optJSONArray("steps")
-                                        if (steps != null) {
-                                            for (j in 0 until steps.length()) {
-                                                val sp = steps.getJSONObject(j)
-                                                if (sp.optString("status") == "in_progress") {
-                                                    activeStep = sp.optString("name")
-                                                    stepPct = (74 + ((j + 1) * 14) / steps.length().coerceAtLeast(1)).coerceIn(74, 88)
-                                                    break
+                }
+
+                // 2. Fallback: GitHub Actions parity build (if Termux hasn't claimed within 18s)
+                val elapsed = System.currentTimeMillis() - startedMs
+                if (!termuxClaimed && elapsed >= 18_000L && (attempt % 4 == 0)) {
+                    try {
+                        val runsObj = JSONObject(gh("GET", "/actions/runs?head_sha=$commitSha&per_page=5"))
+                        val runs = runsObj.optJSONArray("workflow_runs") ?: JSONArray()
+                        var target: JSONObject? = null
+                        for (i in 0 until runs.length()) {
+                            val r = runs.getJSONObject(i)
+                            if (r.optString("name") == WORKFLOW_NAME) {
+                                target = r
+                                break
+                            }
+                        }
+                        if (target == null) {
+                            setPipelineState("BUILD", 72, "GH backup · queued $shortSha...", running = true)
+                        } else {
+                            val st = target.optString("status")
+                            val conc = target.optString("conclusion")
+                            val jobsUrl = target.optString("jobs_url")
+                            val htmlUrl = target.optString("html_url")
+                            if (st != "completed") {
+                                var activeStep = st
+                                if (jobsUrl.isNotEmpty()) {
+                                    runCatching {
+                                        val jobs = JSONObject(gh("GET", jobsUrl)).optJSONArray("jobs")
+                                        if (jobs != null && jobs.length() > 0) {
+                                            val steps = jobs.getJSONObject(0).optJSONArray("steps")
+                                            if (steps != null) {
+                                                for (j in 0 until steps.length()) {
+                                                    val sp = steps.getJSONObject(j)
+                                                    if (sp.optString("status") == "in_progress") {
+                                                        activeStep = sp.optString("name")
+                                                        ghStepPct = (74 + ((j + 1) * 14) / steps.length().coerceAtLeast(1)).coerceIn(74, 88)
+                                                        break
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            setPipelineState("BUILD", stepPct, "$shortSha · $activeStep", running = true)
-                        } else if (conc == "success") {
-                            if (!ShizukuShell.isReady()) {
-                                setPipelineState(
-                                    "LIVE", 92,
-                                    "Build $shortSha green, but Shizuku is offline!",
-                                    running = false, error = true,
-                                    errDetail = "Build $shortSha succeeded, but Shizuku is offline so auto-install cannot run."
-                                )
+                                setPipelineState("BUILD", ghStepPct, "GH · $shortSha · $activeStep", running = true)
+                            } else if (conc == "success") {
+                                if (!ShizukuShell.isReady()) {
+                                    setPipelineState(
+                                        "LIVE", 92,
+                                        "GH build $shortSha green, but Shizuku is offline!",
+                                        running = false, error = true,
+                                        errDetail = "Build $shortSha succeeded, but Shizuku is offline so auto-install cannot run."
+                                    )
+                                } else {
+                                    setPipelineState("LIVE", 90, "GH $shortSha green — fetching APK...", running = true)
+                                    CloudApkAutoUpdater.checkNow(this)
+                                    ui.postDelayed({
+                                        if (buildGen.get() == gen && !isDestroyed) CloudApkAutoUpdater.checkNow(this)
+                                    }, 6000)
+                                }
+                                return@Thread
                             } else {
-                                setPipelineState("LIVE", 90, "Build $shortSha green — fetching APK...", running = true)
-                                CloudApkAutoUpdater.checkNow(this)
-                                ui.postDelayed({
-                                    if (buildGen.get() == gen && !isDestroyed) CloudApkAutoUpdater.checkNow(this)
-                                }, 6000)
-                            }
-                            return@Thread
-                        } else {
-                            var failedSteps = ""
-                            if (jobsUrl.isNotEmpty()) {
-                                runCatching {
-                                    val jobs = JSONObject(gh("GET", jobsUrl)).optJSONArray("jobs")
-                                    val bad = ArrayList<String>()
-                                    if (jobs != null) {
-                                        for (k in 0 until jobs.length()) {
-                                            val steps = jobs.getJSONObject(k).optJSONArray("steps") ?: continue
-                                            for (j in 0 until steps.length()) {
-                                                val sp = steps.getJSONObject(j)
-                                                if (sp.optString("conclusion") == "failure") bad.add(sp.optString("name"))
+                                var failedSteps = ""
+                                if (jobsUrl.isNotEmpty()) {
+                                    runCatching {
+                                        val jobs = JSONObject(gh("GET", jobsUrl)).optJSONArray("jobs")
+                                        val bad = ArrayList<String>()
+                                        if (jobs != null) {
+                                            for (k in 0 until jobs.length()) {
+                                                val steps = jobs.getJSONObject(k).optJSONArray("steps") ?: continue
+                                                for (j in 0 until steps.length()) {
+                                                    val sp = steps.getJSONObject(j)
+                                                    if (sp.optString("conclusion") == "failure") bad.add(sp.optString("name"))
+                                                }
                                             }
                                         }
+                                        failedSteps = bad.joinToString(", ")
                                     }
-                                    failedSteps = bad.joinToString(", ")
                                 }
+                                val shortMsg = if (failedSteps.isNotEmpty()) "GH build $conc ($shortSha): $failedSteps" else "GH build $conc ($shortSha)"
+                                val fullMsg = "$shortMsg\nWorkflow: $WORKFLOW_NAME\nLogs: $htmlUrl"
+                                setPipelineState("BUILD", 100, shortMsg, running = false, error = true, errDetail = fullMsg)
+                                return@Thread
                             }
-                            val shortMsg = if (failedSteps.isNotEmpty()) "Build $conc ($shortSha): $failedSteps" else "Build $conc ($shortSha)"
-                            val fullMsg = "$shortMsg\nWorkflow: $WORKFLOW_NAME\nLogs: $htmlUrl"
-                            setPipelineState("BUILD", 100, shortMsg, running = false, error = true, errDetail = fullMsg)
-                            return@Thread
                         }
+                    } catch (e: Exception) {
+                        appendLog("BUILD", "GH poll retry: ${e.message}")
                     }
-                } catch (e: Exception) {
-                    appendLog("BUILD", "Poll retry: ${e.message}")
                 }
-                try { Thread.sleep(8000) } catch (_: InterruptedException) { return@Thread }
+                try { Thread.sleep(2500) } catch (_: InterruptedException) { return@Thread }
             }
             setPipelineState("BUILD", 100, "Build watcher timed out for $shortSha", running = false, error = true)
         }, "BuildWatch-$shortSha").apply {
