@@ -67,9 +67,9 @@ class ArmedOrbView(context: Context) : View(context) {
 
     private val density = resources.displayMetrics.density
 
-    private val electricBlue = Color.parseColor("#008CFF")
-    private val electricCyan = Color.parseColor("#38ECFF")
-    private val electricCore = Color.parseColor("#E8FDFF")
+    private val electricBlue = Color.parseColor("#FF1A1A")
+    private val electricCyan = Color.parseColor("#FF5A4D")
+    private val electricCore = Color.parseColor("#FFECEA")
 
     // Milky Way backdrop + live space paints (zero per-frame allocations)
     private var milkyWayBitmap: Bitmap? = null
@@ -112,7 +112,7 @@ class ArmedOrbView(context: Context) : View(context) {
     private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val brainFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#1177DD")
+        color = Color.parseColor("#CC1122")
     }
     private val glowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -262,10 +262,10 @@ class ArmedOrbView(context: Context) : View(context) {
         haloPaint.shader = RadialGradient(
             cx, cy, scale * 1.6f,
             intArrayOf(
-                Color.argb(118, 44, 232, 255),
-                Color.argb(58, 0, 140, 255),
-                Color.argb(20, 42, 68, 196),
-                Color.argb(0, 2, 4, 22)
+                Color.argb(118, 255, 70, 60),
+                Color.argb(58, 255, 20, 20),
+                Color.argb(20, 170, 20, 40),
+                Color.argb(0, 22, 2, 4)
             ),
             floatArrayOf(0f, 0.34f, 0.68f, 1f),
             Shader.TileMode.CLAMP
@@ -274,9 +274,9 @@ class ArmedOrbView(context: Context) : View(context) {
         cosmicWashPaint.shader = RadialGradient(
             cx, cy, max(w, h) * 0.55f,
             intArrayOf(
-                Color.argb(90, 56, 236, 255),
-                Color.argb(38, 92, 70, 224),
-                Color.argb(0, 2, 4, 18)
+                Color.argb(90, 255, 70, 60),
+                Color.argb(38, 200, 30, 60),
+                Color.argb(0, 18, 2, 4)
             ),
             floatArrayOf(0f, 0.45f, 1f),
             Shader.TileMode.CLAMP
