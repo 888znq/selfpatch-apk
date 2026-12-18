@@ -1432,6 +1432,9 @@ class AiPatchActivity : Activity() {
         awaitingStartReady = true
         startMsgCount = lastStreamCount.coerceAtLeast(0)
         lastIdleTicks = 0
+        lastSig = ""
+        seenSigs.clear()
+        prefs.edit().remove("done").apply()
         setPipelineState("PULL", 14, "Loading local repo map...", running = true)
         Thread {
             try {
@@ -1611,13 +1614,13 @@ class AiPatchActivity : Activity() {
         val isPull = pullCode != null
         val sig = "$msgN:${payload.hashCode()}"
         if (!forceManual) {
+            val done = prefs.getStringSet("done", emptySet()).orEmpty()
+            if (sig in done || sig in seenSigs) return
             if (sig != lastSig) {
                 lastSig = sig
                 setPipelineState("CHECK", 56, if (isPull) "Pull detected - verifying..." else "END_PATCH detected...", running = true)
                 return
             }
-            val done = prefs.getStringSet("done", emptySet()).orEmpty()
-            if (sig in done || sig in seenSigs) return
             seenSigs.add(sig)
         } else {
             seenSigs.add(sig)
