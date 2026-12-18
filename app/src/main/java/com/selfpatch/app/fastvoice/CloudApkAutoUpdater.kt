@@ -6,6 +6,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -91,6 +92,23 @@ object CloudApkAutoUpdater {
             .build()
     }
 
+    private val localCheckClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(1, TimeUnit.SECONDS)
+            .readTimeout(2, TimeUnit.SECONDS)
+            .callTimeout(3, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun hasLocalUnpushedCommits(): Boolean = runCatching {
+        val req = Request.Builder().url("http://127.0.0.1:18765/health").build()
+        localCheckClient.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) return false
+            val obj = JSONObject(r.body?.string().orEmpty())
+            obj.optInt("unpushedCount", 0) > 0 || obj.optBoolean("building", false)
+        }
+    }.getOrDefault(false)
+
     fun start(context: Context) {
         val repo = BuildConfig.CLOUD_UPDATE_REPO.trim()
         if (repo.isEmpty()) return
@@ -120,13 +138,11 @@ object CloudApkAutoUpdater {
         while (true) {
             try {
                 fetchOnce(ctx, repo, sseUrl)
-
                 val req = Request.Builder()
                     .url(sseUrl)
                     .header("Accept", "text/event-stream")
                     .header("Cache-Control", "no-cache")
                     .build()
-
                 sseClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         Log.w(TAG, "SSE HTTP ${resp.code} for $repo")
@@ -154,12 +170,7 @@ object CloudApkAutoUpdater {
             } catch (t: Throwable) {
                 Log.w(TAG, "SSE loop error ($repo): ${t.message}")
             }
-
-            try {
-                Thread.sleep(backoffMs)
-            } catch (_: InterruptedException) {
-                return
-            }
+            try { Thread.sleep(backoffMs) } catch (_: InterruptedException) { return }
             backoffMs = (backoffMs * 2L).coerceAtMost(30_000L)
         }
     }
@@ -191,50 +202,44 @@ object CloudApkAutoUpdater {
         val expectedSize = obj.optLong("size", 0L)
         val remoteTs = obj.optLong("ts", 0L)
         val remoteVerCode = obj.optInt("verCode", 0)
-
         if (sha.isEmpty() || url.isEmpty()) return
 
         val builtSha = BuildConfig.BUILD_COMMIT_SHA.trim()
         if (builtSha.isNotEmpty() && builtSha.equals(sha, ignoreCase = true)) return
 
-        // Guard: do not overwrite a newer local USB build with an older cloud release
-        val lastUpdateMs = getInstalledUpdateTimeMs(ctx)
-        if (remoteTs > 0L && lastUpdateMs > 0L && remoteTs <= lastUpdateMs - 5_000L) return
-
-        // Guard: prevent rapid retry loop if an install failed
-        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val lastSha = prefs.getString(KEY_LAST_ATTEMPT_SHA, "").orEmpty()
-        val lastMs = prefs.getLong(KEY_LAST_ATTEMPT_MS, 0L)
-        if (lastSha.equals(sha, ignoreCase = true) && (System.currentTimeMillis() - lastMs) < RETRY_COOLDOWN_MS) {
+        if (BuildConfig.VERSION_NAME.contains(".local-") && hasLocalUnpushedCommits()) {
+            Log.i(TAG, "Skipping cloud update ${sha.take(7)}: local repo has unpushed commits or active build")
             return
         }
 
+        val lastUpdateMs = getInstalledUpdateTimeMs(ctx)
+        if (remoteTs > 0L && lastUpdateMs > 0L && remoteTs <= lastUpdateMs - 5_000L) return
+
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val lastSha = prefs.getString(KEY_LAST_ATTEMPT_SHA, "").orEmpty()
+        val lastMs = prefs.getLong(KEY_LAST_ATTEMPT_MS, 0L)
+        if (lastSha.equals(sha, ignoreCase = true) && (System.currentTimeMillis() - lastMs) < RETRY_COOLDOWN_MS) return
+
         if (!ShizukuShell.isReady()) {
             Log.w(TAG, "Cloud update available ($repo @ ${sha.take(7)} v$remoteVerCode) but Shizuku is offline")
-            emitStatus("LIVE", 92, "Update ${sha.take(7)} ready, but Shizuku is offline", true)
             return
         }
 
         if (!installing.compareAndSet(false, true)) return
         try {
-            Log.i(TAG, "Downloading cloud APK $repo @ ${sha.take(7)} (verCode=$remoteVerCode)...")
-            emitStatus("LIVE", 90, "Downloading APK ${sha.take(7)}...")
+            emitStatus("LIVE", 90, "Downloading cloud APK ${sha.take(7)}...")
             val apkFile = File(ctx.cacheDir, "$repo-cloud-update.apk")
             if (!downloadAndVerify(url, apkFile, expectedSize, expectedSha256)) {
-                Log.e(TAG, "Download/verify failed for $repo @ ${sha.take(7)}")
-                emitStatus("LIVE", 95, "APK download or verify failed (${sha.take(7)})", true)
+                emitStatus("LIVE", 95, "Cloud APK download/verify failed (${sha.take(7)})", true)
                 return
             }
-
             prefs.edit()
                 .putString(KEY_LAST_ATTEMPT_SHA, sha)
                 .putLong(KEY_LAST_ATTEMPT_MS, System.currentTimeMillis())
                 .commit()
 
-            emitStatus("LIVE", 97, "Staging APK via Shizuku...")
             val tmpApk = "/data/local/tmp/$repo-cloud-update.apk"
             if (!streamFileToShizuku(apkFile, tmpApk, "644")) {
-                Log.e(TAG, "Failed streaming APK to $tmpApk via Shizuku")
                 emitStatus("LIVE", 97, "Shizuku stream failed for ${sha.take(7)}", true)
                 return
             }
@@ -242,11 +247,7 @@ object CloudApkAutoUpdater {
 
             emitStatus("LIVE", 99, "Installing v$remoteVerCode via Shizuku...")
             val rearmA11y = (repo == "selfpatch-apk") || MyAccessibilityService.isRunning
-            val launched = launchDetachedInstall(ctx.packageName, repo, tmpApk, rearmA11y)
-            Log.i(TAG, "Detached Shizuku install triggered=$launched ($repo @ ${sha.take(7)})")
-            if (!launched) {
-                emitStatus("LIVE", 99, "Shizuku install command failed", true)
-            }
+            launchDetachedInstall(ctx.packageName, repo, tmpApk, rearmA11y)
         } finally {
             installing.set(false)
         }
@@ -263,18 +264,10 @@ object CloudApkAutoUpdater {
         info.lastUpdateTime
     }.getOrDefault(0L)
 
-    private fun downloadAndVerify(
-        url: String,
-        dest: File,
-        expectedSize: Long,
-        expectedSha256: String
-    ): Boolean = runCatching {
+    private fun downloadAndVerify(url: String, dest: File, expectedSize: Long, expectedSha256: String): Boolean = runCatching {
         val req = Request.Builder().url(url).build()
         httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                Log.e(TAG, "APK HTTP ${resp.code} from $url")
-                return false
-            }
+            if (!resp.isSuccessful) return false
             val body = resp.body ?: return false
             val totalExpected = if (expectedSize > 0L) expectedSize else body.contentLength()
             val md = MessageDigest.getInstance("SHA-256")
@@ -292,33 +285,23 @@ object CloudApkAutoUpdater {
                         total += n
                         if (totalExpected > 0L) {
                             val dlPct = ((total * 100L) / totalExpected).toInt().coerceIn(0, 100)
-                            if (dlPct >= lastReportedPct + 10 || dlPct == 100) {
+                            if (dlPct >= lastReportedPct + 15 || dlPct == 100) {
                                 lastReportedPct = dlPct
-                                val barPct = 90 + (dlPct * 6) / 100
-                                emitStatus("LIVE", barPct, "Downloading APK $dlPct%...")
+                                emitStatus("LIVE", 90 + (dlPct * 6) / 100, "Downloading APK $dlPct%...")
                             }
                         }
                     }
                 }
                 out.flush()
             }
-            if (expectedSize > 0L && total != expectedSize) {
-                Log.e(TAG, "Size mismatch: got=$total expected=$expectedSize")
-                dest.delete()
-                return false
-            }
+            if (expectedSize > 0L && total != expectedSize) { dest.delete(); return false }
             if (expectedSha256.isNotEmpty()) {
                 val gotHex = md.digest().joinToString("") { "%02x".format(it) }
-                if (!gotHex.equals(expectedSha256, ignoreCase = true)) {
-                    Log.e(TAG, "SHA-256 mismatch: got=$gotHex expected=$expectedSha256")
-                    dest.delete()
-                    return false
-                }
+                if (!gotHex.equals(expectedSha256, ignoreCase = true)) { dest.delete(); return false }
             }
             true
         }
     }.getOrElse {
-        Log.e(TAG, "Download error: ${it.message}")
         runCatching { dest.delete() }
         false
     }
@@ -348,40 +331,14 @@ object CloudApkAutoUpdater {
 
     private fun streamBytesToShizuku(bytes: ByteArray, destPath: String, chmodMode: String): Boolean = runCatching {
         val p = shizukuExec(arrayOf("sh", "-c", "cat > '$destPath' && chmod $chmodMode '$destPath'")) ?: return false
-        val errBuf = StringBuilder()
-        val errThread = Thread({
-            runCatching { p.errorStream.bufferedReader().forEachLine { errBuf.append(it).append('\n') } }
-        }, "ShizukuWriteErr").apply { isDaemon = true; start() }
-        p.outputStream.use { out ->
-            out.write(bytes)
-            out.flush()
-        }
-        val code = p.waitFor()
-        errThread.join(1000)
-        if (code != 0) {
-            Log.e(TAG, "Shizuku write exit=$code err=$errBuf")
-            false
-        } else true
+        p.outputStream.use { it.write(bytes); it.flush() }
+        p.waitFor() == 0
     }.getOrDefault(false)
 
     private fun streamFileToShizuku(src: File, destPath: String, chmodMode: String): Boolean = runCatching {
         val p = shizukuExec(arrayOf("sh", "-c", "cat > '$destPath' && chmod $chmodMode '$destPath'")) ?: return false
-        val errBuf = StringBuilder()
-        val errThread = Thread({
-            runCatching { p.errorStream.bufferedReader().forEachLine { errBuf.append(it).append('\n') } }
-        }, "ShizukuCopyErr").apply { isDaemon = true; start() }
-        src.inputStream().use { inp ->
-            p.outputStream.use { out ->
-                inp.copyTo(out, 64 * 1024)
-                out.flush()
-            }
-        }
-        val code = p.waitFor()
-        errThread.join(1000)
-        if (code != 0) {
-            Log.e(TAG, "Shizuku copy exit=$code err=$errBuf")
-            false
-        } else true
+        src.inputStream().use { inp -> p.outputStream.use { out -> inp.copyTo(out, 64 * 1024); out.flush() } }
+        p.waitFor() == 0
     }.getOrDefault(false)
 
     private fun launchDetachedInstall(pkg: String, repo: String, tmpApk: String, rearmA11y: Boolean): Boolean {
@@ -412,16 +369,10 @@ object CloudApkAutoUpdater {
             appendLine("fi")
             appendLine("rm -f '$scriptPath'")
         }
-
-        if (!streamBytesToShizuku(script.toByteArray(Charsets.UTF_8), scriptPath, "755")) {
-            return false
-        }
+        if (!streamBytesToShizuku(script.toByteArray(Charsets.UTF_8), scriptPath, "755")) return false
         val launcherCmd = "if command -v nohup >/dev/null 2>&1; then nohup sh '$scriptPath' </dev/null >/dev/null 2>&1 & else sh '$scriptPath' </dev/null >/dev/null 2>&1 & fi"
         val p = shizukuExec(arrayOf("sh", "-c", launcherCmd)) ?: return false
-        return runCatching {
-            p.waitFor(3, TimeUnit.SECONDS)
-            true
-        }.getOrDefault(true)
+        return runCatching { p.waitFor(3, TimeUnit.SECONDS); true }.getOrDefault(true)
     }
 }
 
@@ -430,8 +381,9 @@ class AiPatchActivity : Activity() {
     companion object {
         private const val REPO = "888znq/selfpatch-apk"
         private const val PREFS = "ai_patch"
-        private const val WORKFLOW_NAME = "Build SelfPatch APK"
-        private val STAGES = listOf("PULL", "AI", "CHECK", "COMMIT", "BUILD", "LIVE")
+        private const val LOCAL_BASE = "http://127.0.0.1:18765"
+        private const val MAX_AUTO_RETRIES = 3
+        private val STAGES = listOf("PULL", "AI", "CHECK", "BUILD", "LIVE")
 
         fun attach(host: Activity) {
             val dp = host.resources.displayMetrics.density
@@ -461,20 +413,26 @@ class AiPatchActivity : Activity() {
     private val pullEnd = "${eq}END_PULL$eq"
     private val splitMark = "${eq}SPLIT$eq"
     private val blockMark = "${eq}BLOCK$eq"
-    private val deleteMark = "${eq}DELETE$eq"
     private val endMark = "${eq}END_PATCH$eq"
     private val fileTag = "=".repeat(4) + " FILE: "
     private val fileTail = " " + "=".repeat(4)
 
     private val hosts = setOf("claude.ai", "chatgpt.com", "gemini.google.com")
-    private val codeExt = listOf(".kt", ".kts", ".xml", ".js", ".html", ".css", ".json", ".yml", ".properties")
+    private val codeExt = listOf(".kt", ".kts", ".xml", ".js", ".html", ".css", ".json", ".yml", ".properties", ".sh")
+    private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
-    private val http by lazy { OkHttpClient.Builder().callTimeout(60, TimeUnit.SECONDS).build() }
+    private val http by lazy { OkHttpClient.Builder().callTimeout(45, TimeUnit.SECONDS).build() }
+    private val localHttp by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
     private val ui = Handler(Looper.getMainLooper())
-    private val blobCache = HashMap<String, String>()
     private val seenSigs = HashSet<String>()
     private val logLines = ArrayList<String>()
-    private val buildGen = AtomicInteger(0)
+    private val watchGen = AtomicInteger(0)
 
     private lateinit var web: WebView
     private lateinit var bottomDock: FrameLayout
@@ -482,15 +440,18 @@ class AiPatchActivity : Activity() {
     private lateinit var barFillBg: View
     private lateinit var barTopEdge: View
     private lateinit var shimmerView: View
-    private lateinit var stageStrip: LinearLayout
-    private val stageViews = LinkedHashMap<String, TextView>()
+    private lateinit var localPill: TextView
+    private lateinit var gitPill: TextView
     private lateinit var stageNoteView: TextView
+    private val stageViews = LinkedHashMap<String, TextView>()
     private lateinit var errBanner: LinearLayout
     private lateinit var errTextView: TextView
     private lateinit var logDrawer: LinearLayout
     private lateinit var logTextView: TextView
     private lateinit var logScrollView: ScrollView
     private lateinit var logBtn: Button
+    private lateinit var pushBtn: Button
+    private lateinit var revertBtn: Button
 
     private var auto = true
     private var lastSig = ""
@@ -506,8 +467,17 @@ class AiPatchActivity : Activity() {
     private var lastStreamLen = -1
     private var lastStreamCount = -1
     private var streamTicks = 0
+    private var autoRetryCount = 0
     private var barWidthAnim: ValueAnimator? = null
     private var shimmerAnim: ObjectAnimator? = null
+    private var launchedTermuxActivityOnce = false
+    private var daemonAutoStarting = false
+
+    @Volatile private var localReady = false
+    @Volatile private var gitReady = false
+    @Volatile private var unpushedCount = 0
+    @Volatile private var remoteShort = "origin"
+    @Volatile private var isPushing = false
     @Volatile private var busy = false
 
     private val readJs = """
@@ -600,39 +570,32 @@ class AiPatchActivity : Activity() {
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
 
-        // 1. Collapsible EXTOS Log Drawer (#000432)
+        // 1. Collapsible EXTOS Log Drawer (#000432) with fallback manual Apply button
         logTextView = TextView(this).apply {
             setTextColor(Color.parseColor("#E2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.MONOSPACE
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
-        logScrollView = ScrollView(this).apply {
-            addView(logTextView)
-        }
+        logScrollView = ScrollView(this).apply { addView(logTextView) }
         val logHead = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#00021C"))
             setPadding(dp(8), dp(4), dp(6), dp(4))
             addView(TextView(this@AiPatchActivity).apply {
-                text = "PIPELINE LOGS (${BuildConfig.BUILD_COMMIT_SHA.take(7)})"
+                text = "LOGS (${BuildConfig.BUILD_COMMIT_SHA.take(7)})"
                 setTextColor(Color.parseColor("#38BDF8"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                typeface = Typeface.MONOSPACE
-                setTypeface(typeface, Typeface.BOLD)
+                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(makeSmallBtn("Clear", 0xFF1E293B.toInt()) {
-                logLines.clear()
-                logTextView.text = ""
-            })
+            addView(makeSmallBtn("Apply", 0xFF065F46.toInt()) { manualScanNow() })
+            addView(makeSmallBtn("Clear", 0xFF1E293B.toInt()) { logLines.clear(); logTextView.text = "" })
             addView(makeSmallBtn("Copy", 0xFF1E293B.toInt()) {
                 copyText(logLines.joinToString("\n"))
                 Toast.makeText(this@AiPatchActivity, "Logs copied", Toast.LENGTH_SHORT).show()
             })
-            addView(makeSmallBtn("Hide", 0xFF1E293B.toInt()) {
-                logDrawer.visibility = View.GONE
-            })
+            addView(makeSmallBtn("Hide", 0xFF1E293B.toInt()) { logDrawer.visibility = View.GONE })
         }
         logDrawer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -641,15 +604,14 @@ class AiPatchActivity : Activity() {
             addView(View(this@AiPatchActivity).apply { setBackgroundColor(Color.parseColor("#33FFFFFF")) },
                 LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
             addView(logHead)
-            addView(logScrollView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(148)))
+            addView(logScrollView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(152)))
         }
 
-        // 2. EXTOS Red Error Banner (#C62828)
+        // 2. Red Error Banner (#C62828)
         errTextView = TextView(this).apply {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -661,47 +623,37 @@ class AiPatchActivity : Activity() {
             visibility = View.GONE
             addView(errTextView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(makeSmallBtn("Fix AI", 0xFF7F1D1D.toInt()) {
-                val msg = "The last patch/build failed. Inspect and fix this error:\n$lastErrFull"
-                send(msg)
+                send("The last patch/build failed. Inspect and fix this error, ending with $endMark:\n\n$lastErrFull")
                 setPipelineState("AI", 28, "Sent error to AI for fix", running = true)
             })
             addView(makeSmallBtn("Copy", 0xFF7F1D1D.toInt()) {
                 copyText(lastErrFull)
                 Toast.makeText(this@AiPatchActivity, "Error copied", Toast.LENGTH_SHORT).show()
             })
-            addView(makeSmallBtn("X", 0xFF7F1D1D.toInt()) {
-                errBanner.visibility = View.GONE
-            })
+            addView(makeSmallBtn("X", 0xFF7F1D1D.toInt()) { errBanner.visibility = View.GONE })
         }
 
-        // 3. EXTOS Stage Progress Strip (PULL > AI > CHECK > COMMIT > BUILD > LIVE)
-        stageStrip = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#090D16"))
-            setPadding(dp(6), dp(3), dp(8), dp(3))
+        // 3. Readiness & Status Row (LOCAL / GIT pills + live note)
+        localPill = TextView(this).apply {
+            text = "● LOCAL"
+            setTextColor(Color.parseColor("#FCD34D"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = pillDrawable(0x4478350F, 0x66F59E0B, 4)
             setOnClickListener {
-                logDrawer.visibility = if (logDrawer.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                Toast.makeText(this@AiPatchActivity, "Checking/starting Termux daemon...", Toast.LENGTH_SHORT).show()
+                checkLocalHealth(autoStart = true)
             }
         }
-        STAGES.forEachIndexed { idx, name ->
-            if (idx > 0) {
-                stageStrip.addView(TextView(this).apply {
-                    text = " › "
-                    setTextColor(Color.parseColor("#55FFFFFF"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-                    typeface = Typeface.MONOSPACE
-                })
-            }
-            val tv = TextView(this).apply {
-                text = name
-                setTextColor(Color.parseColor("#59FFFFFF"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-                typeface = Typeface.MONOSPACE
-                setTypeface(typeface, Typeface.BOLD)
-            }
-            stageViews[name] = tv
-            stageStrip.addView(tv)
+        gitPill = TextView(this).apply {
+            text = "● GIT"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = pillDrawable(0x441E293B, 0x44FFFFFF, 4)
+            setOnClickListener { loadTokenFromFirebase(true) }
         }
         stageNoteView = TextView(this).apply {
             text = "Ready · ${BuildConfig.BUILD_COMMIT_SHA.take(7)}"
@@ -712,16 +664,52 @@ class AiPatchActivity : Activity() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(8), 0, 0, 0)
+            setOnClickListener { toggleLogs() }
         }
-        stageStrip.addView(stageNoteView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#060911"))
+            setPadding(dp(6), dp(2), dp(8), dp(2))
+            addView(localPill)
+            addView(gitPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(dp(5), 0, 0, 0)
+            })
+            addView(stageNoteView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
 
-        // 4. EXTOS Obsidian Slate Bottom Dock + Emerald Progress Fill + Shimmer Sweep
+        // 4. Stage Progress Strip (PULL > AI > CHECK > BUILD > LIVE)
+        val stageStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#090D16"))
+            setPadding(dp(8), dp(1), dp(8), dp(2))
+            setOnClickListener { toggleLogs() }
+        }
+        STAGES.forEachIndexed { idx, name ->
+            if (idx > 0) {
+                stageStrip.addView(TextView(this).apply {
+                    text = " › "
+                    setTextColor(Color.parseColor("#44FFFFFF"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+                    typeface = Typeface.MONOSPACE
+                })
+            }
+            val tv = TextView(this).apply {
+                text = name
+                setTextColor(Color.parseColor("#59FFFFFF"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            }
+            stageViews[name] = tv
+            stageStrip.addView(tv)
+        }
+
+        // 5. Obsidian Slate Bottom Dock + Emerald Progress Fill + Shimmer
         barFillBg = View(this).apply {
             background = gradDrawable(intArrayOf(0xFF065F46.toInt(), 0xFF059669.toInt(), 0xFF10B981.toInt()))
         }
-        barTopEdge = View(this).apply {
-            setBackgroundColor(Color.parseColor("#34D399"))
-        }
+        barTopEdge = View(this).apply { setBackgroundColor(Color.parseColor("#34D399")) }
         shimmerView = View(this).apply {
             background = gradDrawable(intArrayOf(0x00FFFFFF, 0x48FFFFFF, 0x00FFFFFF))
             visibility = View.GONE
@@ -743,12 +731,8 @@ class AiPatchActivity : Activity() {
                 isAllCaps = false
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                typeface = Typeface.MONOSPACE
-                setTypeface(typeface, Typeface.BOLD)
-                minWidth = 0
-                minimumWidth = 0
-                minHeight = 0
-                minimumHeight = 0
+                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
                 setPadding(dp(9), dp(4), dp(9), dp(4))
                 background = pillDrawable(0x660B1220, 0x38FFFFFF, 6)
                 setOnClickListener { onTap(this) }
@@ -762,17 +746,18 @@ class AiPatchActivity : Activity() {
         addDockBtn("Claude") { web.loadUrl("https://claude.ai/new") }
         addDockBtn("GPT") { web.loadUrl("https://chatgpt.com/") }
         addDockBtn("Gem") { web.loadUrl("https://gemini.google.com/app") }
-        addDockBtn("Init") { startSession() }
+        addDockBtn("Start") { startSession() }
         addDockBtn("Auto:ON") { b ->
             auto = !auto
+            autoRetryCount = 0
             b.text = if (auto) "Auto:ON" else "Auto:OFF"
             b.background = pillDrawable(if (auto) 0x660B1220 else 0x885A1E1E.toInt(), 0x44FFFFFF, 6)
         }
-        addDockBtn("Apply") { manualScanNow() }
-        logBtn = addDockBtn("Logs") {
-            logDrawer.visibility = if (logDrawer.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        }
+        pushBtn = addDockBtn("Push") { triggerPush() }
+        revertBtn = addDockBtn("Revert") { confirmRevert() }
+        logBtn = addDockBtn("Logs") { toggleLogs() }
         addDockBtn("Key") { loadTokenFromFirebase(true) }
+        updatePushButton()
 
         val dockScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -800,30 +785,58 @@ class AiPatchActivity : Activity() {
             addView(errBanner, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(View(this@AiPatchActivity).apply { setBackgroundColor(Color.parseColor("#22FFFFFF")) },
                 LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
-            addView(stageStrip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(24)))
+            addView(statusRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(22)))
+            addView(stageStrip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(18)))
             addView(bottomDock, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)))
         }
         setContentView(root)
 
         CloudApkAutoUpdater.onStatus = { stage, pct, detail, isErr ->
-            setPipelineState(
-                stage = stage,
-                pct = pct,
-                note = detail,
-                running = !isErr && pct < 100,
-                done = !isErr && pct >= 100,
-                error = isErr,
-                errDetail = if (isErr) detail else null
-            )
+            setPipelineState(stage, pct, detail, running = !isErr && pct < 100, done = !isErr && pct >= 100, error = isErr, errDetail = if (isErr) detail else null)
         }
 
-        val shaShort = BuildConfig.BUILD_COMMIT_SHA.take(7).ifEmpty { "local" }
-        appendLog("READY", "SelfPatch v${BuildConfig.VERSION_NAME} ($shaShort) | Shizuku=${ShizukuShell.isReady()}")
-
+        appendLog("READY", "SelfPatch v${BuildConfig.VERSION_NAME} (${BuildConfig.BUILD_COMMIT_SHA.take(7)})")
         web.loadUrl(prefs.getString("url", null) ?: "https://claude.ai/new")
         loadTokenFromFirebase(false)
+        checkLocalHealth(autoStart = true)
         ui.postDelayed(poll, 1800)
         ui.postDelayed(clockTick, 1000)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        checkLocalHealth(autoStart = false)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        web.url?.let { prefs.edit().putString("url", it).apply() }
+        CookieManager.getInstance().flush()
+    }
+
+    override fun onDestroy() {
+        watchGen.incrementAndGet()
+        CloudApkAutoUpdater.onStatus = null
+        barWidthAnim?.cancel()
+        shimmerAnim?.cancel()
+        ui.removeCallbacks(poll)
+        ui.removeCallbacks(clockTick)
+        web.destroy()
+        super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (logDrawer.visibility == View.VISIBLE) {
+            logDrawer.visibility = View.GONE
+            return
+        }
+        if (web.canGoBack()) web.goBack() else super.onBackPressed()
+    }
+
+    private fun toggleLogs() {
+        logDrawer.visibility = if (logDrawer.visibility == View.VISIBLE) View.GONE else View.VISIBLE
     }
 
     private fun makeSmallBtn(label: String, bgColor: Int, onTap: () -> Unit): Button =
@@ -832,12 +845,8 @@ class AiPatchActivity : Activity() {
             isAllCaps = false
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            minWidth = 0
-            minimumWidth = 0
-            minHeight = 0
-            minimumHeight = 0
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
             setPadding(dp(7), dp(2), dp(7), dp(2))
             background = pillDrawable(bgColor, 0x44FFFFFF, 4)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(24)).apply {
@@ -859,9 +868,60 @@ class AiPatchActivity : Activity() {
         val line = "$ts [$tag] $msg"
         ui.post {
             logLines.add(line)
-            if (logLines.size > 120) logLines.removeAt(0)
+            if (logLines.size > 140) logLines.removeAt(0)
             logTextView.text = logLines.joinToString("\n")
             logScrollView.post { logScrollView.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun updateIndicators(localState: String? = null) {
+        ui.post {
+            when (localState ?: if (localReady) "ok" else "off") {
+                "ok" -> {
+                    localPill.text = "● LOCAL"
+                    localPill.setTextColor(Color.parseColor("#6EE7B7"))
+                    localPill.background = pillDrawable(0x44065F46, 0x6610B981, 4)
+                }
+                "warn" -> {
+                    localPill.text = "● LOCAL"
+                    localPill.setTextColor(Color.parseColor("#FCD34D"))
+                    localPill.background = pillDrawable(0x4478350F, 0x66F59E0B, 4)
+                }
+                else -> {
+                    localPill.text = "● LOCAL"
+                    localPill.setTextColor(Color.parseColor("#FCA5A5"))
+                    localPill.background = pillDrawable(0x44991B1B, 0x66EF4444, 4)
+                }
+            }
+            if (gitReady) {
+                gitPill.text = "● GIT"
+                gitPill.setTextColor(Color.parseColor("#6EE7B7"))
+                gitPill.background = pillDrawable(0x44065F46, 0x6610B981, 4)
+            } else {
+                gitPill.text = "● GIT"
+                gitPill.setTextColor(Color.parseColor("#FCA5A5"))
+                gitPill.background = pillDrawable(0x44991B1B, 0x66EF4444, 4)
+            }
+        }
+    }
+
+    private fun updatePushButton() {
+        ui.post {
+            if (isPushing) {
+                pushBtn.text = "Push..."
+                pushBtn.alpha = 0.65f
+                pushBtn.isEnabled = false
+            } else if (unpushedCount > 0) {
+                pushBtn.text = "Push ($unpushedCount)"
+                pushBtn.alpha = 1f
+                pushBtn.isEnabled = true
+                pushBtn.background = pillDrawable(0x99065F46.toInt(), 0x8834D399.toInt(), 6)
+            } else {
+                pushBtn.text = "Push"
+                pushBtn.alpha = 0.55f
+                pushBtn.isEnabled = true
+                pushBtn.background = pillDrawable(0x660B1220, 0x38FFFFFF, 6)
+            }
         }
     }
 
@@ -876,7 +936,7 @@ class AiPatchActivity : Activity() {
             barFillWrap.layoutParams = lp
         } else {
             barWidthAnim = ValueAnimator.ofInt(lp.width, targetW).apply {
-                duration = 260L
+                duration = 240L
                 addUpdateListener { va ->
                     val p = barFillWrap.layoutParams
                     p.width = va.animatedValue as Int
@@ -916,6 +976,7 @@ class AiPatchActivity : Activity() {
         running: Boolean = true,
         done: Boolean = false,
         error: Boolean = false,
+        amber: Boolean = false,
         errDetail: String? = null
     ) {
         appendLog(stage.ifEmpty { "SYS" }, note)
@@ -944,6 +1005,11 @@ class AiPatchActivity : Activity() {
                     errBanner.visibility = View.VISIBLE
                     logBtn.background = pillDrawable(0xCC991B1B.toInt(), 0x88FCA5A5.toInt(), 6)
                 }
+                amber -> {
+                    barFillBg.background = gradDrawable(intArrayOf(0xFF92400E.toInt(), 0xFFD97706.toInt()))
+                    barTopEdge.setBackgroundColor(Color.parseColor("#FCD34D"))
+                    logBtn.background = pillDrawable(0x660B1220, 0x38FFFFFF, 6)
+                }
                 done -> {
                     barFillBg.background = gradDrawable(intArrayOf(0xFF047857.toInt(), 0xFF10B981.toInt()))
                     barTopEdge.setBackgroundColor(Color.parseColor("#6EE7B7"))
@@ -964,21 +1030,24 @@ class AiPatchActivity : Activity() {
             val at = STAGES.indexOf(stage)
             STAGES.forEachIndexed { i, name ->
                 val tv = stageViews[name] ?: return@forEachIndexed
-                val col = when {
-                    at < 0 -> Color.parseColor("#59FFFFFF")
-                    i < at -> Color.parseColor("#81C784")
-                    i > at -> Color.parseColor("#59FFFFFF")
-                    error -> Color.parseColor("#FF8A80")
-                    done -> Color.parseColor("#81C784")
-                    running -> Color.parseColor("#34D399")
-                    else -> Color.parseColor("#64B5F6")
-                }
-                tv.setTextColor(col)
+                tv.setTextColor(
+                    when {
+                        at < 0 -> Color.parseColor("#59FFFFFF")
+                        i < at -> Color.parseColor("#81C784")
+                        i > at -> Color.parseColor("#59FFFFFF")
+                        error -> Color.parseColor("#FF8A80")
+                        amber -> Color.parseColor("#FCD34D")
+                        done -> Color.parseColor("#81C784")
+                        running -> Color.parseColor("#34D399")
+                        else -> Color.parseColor("#64B5F6")
+                    }
+                )
             }
             stageNoteView.text = note
             stageNoteView.setTextColor(
                 when {
                     error -> Color.parseColor("#FF8A80")
+                    amber -> Color.parseColor("#FCD34D")
                     done -> Color.parseColor("#81C784")
                     running -> Color.parseColor("#E2E8F0")
                     else -> Color.parseColor("#94A3B8")
@@ -987,31 +1056,107 @@ class AiPatchActivity : Activity() {
         }
     }
 
-    override fun onPause() {
-        super.onPause()
-        web.url?.let { prefs.edit().putString("url", it).apply() }
-        CookieManager.getInstance().flush()
-    }
-
-    override fun onDestroy() {
-        buildGen.incrementAndGet()
-        CloudApkAutoUpdater.onStatus = null
-        barWidthAnim?.cancel()
-        shimmerAnim?.cancel()
-        ui.removeCallbacks(poll)
-        ui.removeCallbacks(clockTick)
-        web.destroy()
-        super.onDestroy()
-    }
-
-    @Suppress("DEPRECATION")
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        if (logDrawer.visibility == View.VISIBLE) {
-            logDrawer.visibility = View.GONE
-            return
+    private fun localGet(path: String): JSONObject? = runCatching {
+        val req = Request.Builder().url(LOCAL_BASE + path).build()
+        localHttp.newCall(req).execute().use { r ->
+            val txt = r.body?.string().orEmpty()
+            if (txt.isBlank()) null else JSONObject(txt)
         }
-        if (web.canGoBack()) web.goBack() else super.onBackPressed()
+    }.getOrNull()
+
+    private fun localPost(path: String, body: JSONObject = JSONObject(), extraHeader: Pair<String, String>? = null): JSONObject? = runCatching {
+        val b = Request.Builder().url(LOCAL_BASE + path).post(body.toString().toRequestBody(jsonType))
+        if (extraHeader != null) b.header(extraHeader.first, extraHeader.second)
+        localHttp.newCall(b.build()).execute().use { r ->
+            val txt = r.body?.string().orEmpty()
+            if (txt.isBlank()) null else JSONObject(txt)
+        }
+    }.getOrNull()
+
+    private fun applyHealthJson(obj: JSONObject) {
+        localReady = obj.optBoolean("ok", false)
+        unpushedCount = obj.optInt("unpushedCount", 0)
+        remoteShort = obj.optString("remoteShort", "origin").ifEmpty { "origin" }
+        val building = obj.optBoolean("building", false)
+        val shz = obj.optBoolean("shizukuReady", false)
+        updateIndicators(if (building) "warn" else "ok")
+        updatePushButton()
+        appendLog("LOCAL", "Ready (head=${obj.optString("shortSha")} unpushed=$unpushedCount shizuku=$shz)")
+
+        val lastSt = obj.optJSONObject("lastStatus")
+        if (lastSt != null && lastSt.optString("state") == "reverted") {
+            val rTs = lastSt.optLong("ts", 0L)
+            val ackTs = prefs.getLong("last_revert_ack_ts", 0L)
+            if (rTs > ackTs && (System.currentTimeMillis() / 1000L - rTs) < 600L) {
+                prefs.edit().putLong("last_revert_ack_ts", rTs).apply()
+                val msg = lastSt.optString("error", "Auto-reverted to last working version after crash.")
+                setPipelineState("LIVE", 100, "Auto-reverted to $remoteShort", running = false, amber = true, errDetail = msg)
+                ui.post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+            }
+        }
+        if (building && !isRunning) {
+            watchLocalBuildLoop(obj.optString("headSha"))
+        }
+    }
+
+    private fun checkLocalHealth(autoStart: Boolean) {
+        Thread {
+            val h = localGet("/health")
+            if (h != null && h.optBoolean("ok", false)) {
+                daemonAutoStarting = false
+                applyHealthJson(h)
+                return@Thread
+            }
+            localReady = false
+            updateIndicators(if (autoStart) "warn" else "off")
+            if (!autoStart || daemonAutoStarting) return@Thread
+            daemonAutoStarting = true
+            appendLog("LOCAL", "Daemon offline — launching Termux RUN_COMMAND...")
+            ui.post { launchTermuxDaemon() }
+            for (i in 1..10) {
+                try { Thread.sleep(2000) } catch (_: InterruptedException) { break }
+                val h2 = localGet("/health")
+                if (h2 != null && h2.optBoolean("ok", false)) {
+                    daemonAutoStarting = false
+                    applyHealthJson(h2)
+                    return@Thread
+                }
+            }
+            daemonAutoStarting = false
+            updateIndicators("off")
+            appendLog("LOCAL", "Termux daemon did not answer on 127.0.0.1:18765. Open Termux or tap LOCAL.")
+        }.start()
+    }
+
+    private fun launchTermuxDaemon() {
+        try {
+            val intent = Intent("com.termux.RUN_COMMAND").apply {
+                component = ComponentName("com.termux", "com.termux.app.RunCommandService")
+                putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash")
+                putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arrayOf("/data/data/com.termux/files/home/phone-build.sh", "daemon"))
+                putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home")
+                putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+            appendLog("LOCAL", "Sent headless RUN_COMMAND to Termux")
+        } catch (e: Exception) {
+            appendLog("LOCAL", "RUN_COMMAND failed (${e.javaClass.simpleName}): ${e.message}")
+            if (!launchedTermuxActivityOnce) {
+                launchedTermuxActivityOnce = true
+                runCatching {
+                    val launch = packageManager.getLaunchIntentForPackage("com.termux")
+                    if (launch != null) {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(launch)
+                        Toast.makeText(this, "Opened Termux — return after daemon starts", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
     }
 
     private fun token() = prefs.getString("token", "").orEmpty()
@@ -1044,19 +1189,37 @@ class AiPatchActivity : Activity() {
             } catch (e: Exception) {
                 Log.w("AiPatch", "firebase token fetch failed: " + e.message)
             }
-            ui.post {
-                if (found.isNotEmpty()) {
-                    if (found != token()) {
-                        prefs.edit().putString("token", found).apply()
-                        Toast.makeText(this, "GitHub key loaded from Firebase", Toast.LENGTH_SHORT).show()
-                    }
-                    appendLog("KEY", "GitHub token ready (${found.take(4)}...)")
-                } else if (askIfMissing || token().isEmpty()) {
-                    Toast.makeText(this, "No GitHub key in Firebase", Toast.LENGTH_SHORT).show()
-                    askToken()
-                }
+            if (found.isNotEmpty() && found != token()) {
+                prefs.edit().putString("token", found).apply()
+            }
+            val active = if (found.isNotEmpty()) found else token()
+            if (active.isNotEmpty()) {
+                verifyGitPushAccess(active)
+            } else {
+                gitReady = false
+                updateIndicators()
+                if (askIfMissing) ui.post { askToken() }
             }
         }.start()
+    }
+
+    private fun verifyGitPushAccess(tok: String) {
+        runCatching {
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/$REPO")
+                .header("Authorization", "Bearer $tok")
+                .header("Accept", "application/vnd.github+json")
+                .build()
+            http.newCall(req).execute().use { r ->
+                val ok = r.isSuccessful && JSONObject(r.body?.string().orEmpty()).optJSONObject("permissions")?.optBoolean("push", false) == true
+                gitReady = ok
+                appendLog("GIT", if (ok) "Token verified (push ready)" else "Token lacks push permission (${r.code})")
+            }
+        }.onFailure {
+            gitReady = false
+            appendLog("GIT", "GitHub check failed: ${it.message}")
+        }
+        updateIndicators()
     }
 
     private fun askToken() {
@@ -1066,59 +1229,14 @@ class AiPatchActivity : Activity() {
         AlertDialog.Builder(this).setTitle("GitHub token").setView(input)
             .setPositiveButton("Save") { _, _ ->
                 val value = input.text.toString().trim()
-                if (value.isNotEmpty()) prefs.edit().putString("token", value).apply()
+                if (value.isNotEmpty()) {
+                    prefs.edit().putString("token", value).apply()
+                    Thread { verifyGitPushAccess(value) }.start()
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
-
-    private fun work(errStage: String = "CHECK", job: () -> Unit) {
-        if (busy) return
-        busy = true
-        Thread {
-            try {
-                job()
-            } catch (t: Throwable) {
-                val msg = t.message ?: t.toString()
-                Log.e("AiPatch", "work failed ($errStage): $msg", t)
-                setPipelineState(errStage, 100, msg, running = false, error = true, errDetail = "[$errStage] $msg")
-            } finally {
-                busy = false
-            }
-        }.start()
-    }
-
-    private fun gh(method: String, path: String, body: JSONObject? = null, raw: Boolean = false): String {
-        val url = if (path.startsWith("https://")) path else "https://api.github.com/repos/$REPO$path"
-        val request = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer ${token()}")
-            .header("Accept", if (raw) "application/vnd.github.raw+json" else "application/vnd.github+json")
-            .method(method, body?.toString()?.toRequestBody("application/json".toMediaType()))
-            .build()
-        http.newCall(request).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) error("GitHub ${resp.code} on $path: ${text.take(200)}")
-            return text
-        }
-    }
-
-    private fun headSha(): String =
-        JSONObject(gh("GET", "/git/ref/heads/main")).getJSONObject("object").getString("sha")
-
-    private fun files(head: String): Map<String, String> {
-        val tree = JSONObject(gh("GET", "/git/trees/$head?recursive=1")).getJSONArray("tree")
-        val out = LinkedHashMap<String, String>()
-        for (i in 0 until tree.length()) {
-            val node = tree.getJSONObject(i)
-            val path = node.getString("path")
-            if (node.getString("type") == "blob" && codeExt.any { path.endsWith(it) }) out[path] = node.getString("sha")
-        }
-        return out
-    }
-
-    private fun blob(sha: String): String =
-        blobCache.getOrPut(sha) { gh("GET", "/git/blobs/$sha", raw = true).replace("\r\n", "\n") }
 
     private fun send(text: String) {
         runOnUiThread {
@@ -1131,22 +1249,52 @@ class AiPatchActivity : Activity() {
         }
     }
 
-    private fun startSession() = work("PULL") {
-        setPipelineState("PULL", 14, "Loading repo map from GitHub...", running = true)
-        val map = files(headSha()).keys.joinToString("\n")
-        send(
-            listOf(
-                "You are patching the Android repo $REPO. Never guess existing code.",
-                "To read code, reply ONLY with one code block:",
-                "$pullStart\npath:10-80\npath#symbol\ngrep:term\n$pullEnd",
-                "To change code, reply with ONE code block:",
-                "$fileTag<path>$fileTail\n<exact unique old lines>\n$splitMark\n<new lines>",
-                "Put $blockMark between edits. Directly after the code block write $endMark on its own line.",
-                "Files:\n$map",
-                "Reply only: ready."
-            ).joinToString("\n\n")
-        )
-        setPipelineState("AI", 22, "Session map sent — waiting for AI...", running = true)
+    private fun startSession() {
+        if (busy) return
+        busy = true
+        autoRetryCount = 0
+        setPipelineState("PULL", 14, "Loading local repo map...", running = true)
+        Thread {
+            try {
+                val mapObj = localGet("/map")
+                val fileList = ArrayList<String>()
+                if (mapObj != null && mapObj.optBoolean("ok", false)) {
+                    val arr = mapObj.optJSONArray("files") ?: JSONArray()
+                    for (i in 0 until arr.length()) fileList.add(arr.getString(i))
+                } else {
+                    appendLog("PULL", "Local daemon offline; falling back to GitHub file map")
+                    val req = Request.Builder()
+                        .url("https://api.github.com/repos/$REPO/git/trees/main?recursive=1")
+                        .header("Authorization", "Bearer ${token()}")
+                        .build()
+                    http.newCall(req).execute().use { r ->
+                        val tree = JSONObject(r.body?.string().orEmpty()).optJSONArray("tree") ?: JSONArray()
+                        for (i in 0 until tree.length()) {
+                            val n = tree.getJSONObject(i)
+                            val p = n.getString("path")
+                            if (n.getString("type") == "blob" && codeExt.any { p.endsWith(it) }) fileList.add(p)
+                        }
+                    }
+                }
+                send(
+                    listOf(
+                        "You are patching the Android repo $REPO (local-first Termux loop). Never guess existing code.",
+                        "To read code, reply ONLY with one code block:",
+                        "$pullStart\npath:10-80\npath#symbol\ngrep:term\n$pullEnd",
+                        "To change code, reply with ONE code block:",
+                        "${fileTag}PATH_HERE${fileTail}\nOLD_LINES_HERE\n$splitMark\nNEW_LINES_HERE",
+                        "Put $blockMark between edits. Directly after the code block write $endMark on its own line.",
+                        "Files (${fileList.size}):\n${fileList.joinToString("\n")}",
+                        "Reply only: ready."
+                    ).joinToString("\n\n")
+                )
+                setPipelineState("AI", 22, "Session map sent — waiting for AI...", running = true)
+            } catch (t: Throwable) {
+                setPipelineState("PULL", 100, t.message ?: "Failed to load map", running = false, error = true)
+            } finally {
+                busy = false
+            }
+        }.start()
     }
 
     private fun manualScanNow() {
@@ -1160,8 +1308,8 @@ class AiPatchActivity : Activity() {
     }
 
     private fun extractPullBlock(codes: List<String>, fullText: String): String? {
-        val inCode = codes.lastOrNull { it.contains(pullStart) && it.contains(pullEnd) }
-        if (inCode != null && !inCode.contains("path:10-80")) return inCode
+        val inCode = codes.lastOrNull { it.contains(pullStart) && it.contains(pullEnd) && !it.contains("path:10-80") }
+        if (inCode != null) return inCode
         if (fullText.contains("You are patching the Android repo")) return null
         val s = fullText.lastIndexOf(pullStart)
         val e = if (s >= 0) fullText.indexOf(pullEnd, s + pullStart.length) else -1
@@ -1170,7 +1318,7 @@ class AiPatchActivity : Activity() {
     }
 
     private fun extractPatchBlock(codes: List<String>, fullText: String, requireEndMark: Boolean): String? {
-        val matchedCodes = codes.filter { it.contains(fileTag) && !it.contains("<exact unique old lines>") }
+        val matchedCodes = codes.filter { it.contains(fileTag) && !it.contains("OLD_LINES_HERE") && !it.contains("<exact unique old lines>") }
         if (matchedCodes.isNotEmpty()) {
             val joined = matchedCodes.joinToString("\n$blockMark\n")
             val hasEnd = joined.contains(endMark) || fullText.contains(endMark)
@@ -1188,7 +1336,7 @@ class AiPatchActivity : Activity() {
 
     private fun handleReply(raw: String?, forceManual: Boolean) {
         if (raw.isNullOrBlank() || raw == "null") {
-            if (forceManual) setPipelineState("CHECK", 0, "No assistant message found on page", running = false)
+            if (forceManual) setPipelineState("CHECK", 0, "No assistant message found", running = false)
             return
         }
         val decoded = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull() ?: return
@@ -1208,7 +1356,6 @@ class AiPatchActivity : Activity() {
             setPipelineState("AI", pct, "AI generating (${len}c)...", running = true)
             return
         }
-
         if (msgN != lastStreamCount || len != lastStreamLen) {
             lastStreamCount = msgN
             lastStreamLen = len
@@ -1217,18 +1364,17 @@ class AiPatchActivity : Activity() {
 
         val codesArr = reply.optJSONArray("codes") ?: JSONArray()
         val codes = (0 until codesArr.length()).map { codesArr.getString(it).replace("\r\n", "\n") }
-
         val pullCode = extractPullBlock(codes, fullText)
         val patchCode = if (pullCode == null) extractPatchBlock(codes, fullText, !forceManual) else null
         val payload = pullCode ?: patchCode
 
         if (payload == null) {
             if (forceManual) {
-                val hint = if (fullText.contains(fileTag)) "Found FILE header but missing ===SPLIT===" else "No ===PULL=== or patch block in last reply"
+                val hint = if (fullText.contains(fileTag)) "Found FILE header but missing ===SPLIT===" else "No pull or patch block in last reply"
                 setPipelineState("CHECK", 0, hint, running = false)
                 Toast.makeText(this, hint, Toast.LENGTH_SHORT).show()
             } else if (currentStage == "AI" && isRunning) {
-                setPipelineState("AI", 0, "AI ready (waiting for patch/pull)", running = false)
+                setPipelineState("AI", 0, "AI ready", running = false)
             }
             return
         }
@@ -1238,7 +1384,7 @@ class AiPatchActivity : Activity() {
         if (!forceManual) {
             if (sig != lastSig) {
                 lastSig = sig
-                setPipelineState("CHECK", 56, if (isPull) "Pull detected — verifying..." else "END_PATCH detected — verifying...", running = true)
+                setPipelineState("CHECK", 56, if (isPull) "Pull detected — checking..." else "END_PATCH detected...", running = true)
                 return
             }
             val done = prefs.getStringSet("done", emptySet()).orEmpty()
@@ -1250,288 +1396,211 @@ class AiPatchActivity : Activity() {
 
         if (isPull) {
             prefs.edit().putStringSet("done", HashSet(prefs.getStringSet("done", emptySet()).orEmpty()).apply { add(sig) }).apply()
-            answerPull(payload)
+            answerPullLocal(payload)
+        } else if (auto && !forceManual) {
+            applyPatchLocal(payload, sig)
         } else {
-            setPipelineState("CHECK", 58, "Patch ready — tap Commit", running = false)
-            confirmPatch(payload, sig)
+            confirmPatchManual(payload, sig)
         }
     }
 
-    private fun answerPull(code: String) = work("PULL") {
+    private fun answerPullLocal(code: String) {
+        if (busy) return
+        busy = true
         val requests = code.substringAfter(pullStart).substringBefore(pullEnd)
             .lines().map { it.trim() }.filter { it.isNotEmpty() }
-        setPipelineState("PULL", 20, "Pulling ${requests.size} slice(s) from GitHub...", running = true)
-        val all = files(headSha())
-        val out = StringBuilder()
-        for (req in requests) {
-            if (out.length > 30000) {
-                out.append("\n[Limit reached. Request the rest again.]")
-                break
-            }
-            out.append("\n## $req\n")
-            if (req.startsWith("grep:")) {
-                val term = req.removePrefix("grep:").trim()
-                var hits = 0
-                for ((path, sha) in all) {
-                    blob(sha).lines().forEachIndexed { i, line ->
-                        if (hits < 40 && line.contains(term, ignoreCase = true)) {
-                            out.append("$path:${i + 1}: ${line.trim().take(160)}\n")
-                            hits++
-                        }
-                    }
-                    if (hits >= 40) break
+        setPipelineState("PULL", 20, "Pulling ${requests.size} local slice(s)...", running = true)
+        Thread {
+            try {
+                val reqArr = JSONArray().apply { requests.forEach { put(it) } }
+                val res = localPost("/pull", JSONObject().put("requests", reqArr))
+                if (res == null || !res.optBoolean("ok", false)) {
+                    setPipelineState("PULL", 100, "Local daemon offline — tap LOCAL", running = false, error = true)
+                    return@Thread
                 }
-                if (hits == 0) out.append("(no matches)\n")
-                continue
+                send(res.optString("text"))
+                setPipelineState("AI", 30, "Sent ${requests.size} slice(s) — AI thinking...", running = true)
+            } finally {
+                busy = false
             }
-            val range = Regex(":(\\d+)-(\\d+)$").find(req)
-            val symbol = req.substringAfter('#', "")
-            val path = when {
-                range != null -> req.substring(0, range.range.first)
-                else -> req.substringBefore('#')
-            }
-            val sha = all[path]
-            if (sha == null) {
-                out.append("(file not found)\n")
-                continue
-            }
-            val lines = blob(sha).lines()
-            var from = 1
-            var to = lines.size
-            if (range != null) {
-                from = range.groupValues[1].toInt()
-                to = range.groupValues[2].toInt()
-            } else if (symbol.isNotEmpty()) {
-                val at = lines.indexOfFirst { it.contains(symbol) }
-                if (at < 0) {
-                    out.append("(symbol not found)\n")
-                    continue
-                }
-                from = at + 1
-                to = at + 80
-            }
-            from = from.coerceIn(1, lines.size)
-            to = to.coerceIn(from, lines.size)
-            out.append("(lines $from to $to)\n")
-            out.append(lines.subList(from - 1, to).joinToString("\n").take(30000)).append('\n')
-        }
-        send(out.toString())
-        setPipelineState("AI", 30, "Sent ${requests.size} pull(s) — AI thinking...", running = true)
+        }.start()
     }
 
-    private fun confirmPatch(code: String, sig: String) {
+    private fun confirmPatchManual(code: String, sig: String) {
         val paths = code.lines().filter { it.startsWith(fileTag) }
             .map { it.removePrefix(fileTag).trim().trimEnd('=').trim() }.distinct()
         AlertDialog.Builder(this)
-            .setTitle("Commit & build (${paths.size} file${if (paths.size == 1) "" else "s"})?")
+            .setTitle("Apply & build locally (${paths.size} file${if (paths.size == 1) "" else "s"})?")
             .setMessage(paths.joinToString("\n"))
-            .setPositiveButton("Commit") { _, _ ->
-                prefs.edit().putStringSet("done", HashSet(prefs.getStringSet("done", emptySet()).orEmpty()).apply { add(sig) }).apply()
-                work("COMMIT") { commit(code) }
-            }
+            .setPositiveButton("Build") { _, _ -> applyPatchLocal(code, sig) }
             .setNegativeButton("Cancel") { _, _ ->
-                setPipelineState("CHECK", 0, "Cancelled (tap Apply to re-open)", running = false)
+                setPipelineState("CHECK", 0, "Cancelled", running = false)
             }
             .show()
     }
 
-    private fun commit(code: String) {
-        setPipelineState("CHECK", 60, "Validating patch against main...", running = true)
-        val head = headSha()
-        val contents = LinkedHashMap<String, String?>()
-        for (chunk in code.split(Regex("(?m)^$blockMark[ \t]*$"))) {
-            val lines = chunk.replace(endMark, "").trim('\n').lines()
-            if (lines.all { it.isBlank() }) continue
-            val headerAt = lines.indexOfFirst { it.startsWith(fileTag) }
-            if (headerAt < 0) error("A block has no file header. Nothing was committed.")
-            val path = lines[headerAt].removePrefix(fileTag).trim().trimEnd('=').trim()
-            val body = lines.drop(headerAt + 1)
-            if (body.joinToString("").trim() == deleteMark) {
-                contents[path] = null
-                continue
+    private fun applyPatchLocal(code: String, sig: String) {
+        if (busy) return
+        busy = true
+        setPipelineState("CHECK", 62, "Applying patch locally...", running = true)
+        Thread {
+            try {
+                val body = JSONObject().put("patchText", code).put("autoBuild", true)
+                val res = localPost("/apply", body)
+                if (res == null) {
+                    handlePipelineFailure("CHECK", "Local daemon offline", "Could not reach http://127.0.0.1:18765/apply. Tap LOCAL to start Termux daemon.")
+                    return@Thread
+                }
+                if (!res.optBoolean("ok", false)) {
+                    val err = res.optString("error", "Patch validation failed")
+                    handlePipelineFailure("CHECK", "Patch mismatch", err)
+                    return@Thread
+                }
+                prefs.edit()
+                    .putStringSet("done", HashSet(prefs.getStringSet("done", emptySet()).orEmpty()).apply { add(sig) })
+                    .putString("reopen_from", BuildConfig.BUILD_COMMIT_SHA)
+                    .apply()
+                unpushedCount = res.optInt("unpushedCount", unpushedCount + 1)
+                updatePushButton()
+                val sha = res.optString("sha")
+                setPipelineState("BUILD", 72, "Local ${sha.take(7)} — starting build...", running = true)
+                watchLocalBuildLoop(sha)
+            } finally {
+                busy = false
             }
-            val at = body.indexOfFirst { it.trim() == splitMark }
-            if (at < 0) error("$path: split marker missing. Nothing was committed.")
-            val old = body.subList(0, at).joinToString("\n")
-            val replacement = body.subList(at + 1, body.size).joinToString("\n")
-            if (old.isBlank()) error("$path: old lines are empty. Nothing was committed.")
-            val current = if (contents.containsKey(path)) {
-                contents[path] ?: error("$path was already deleted.")
-            } else {
-                gh("GET", "/contents/$path?ref=$head", raw = true).replace("\r\n", "\n")
-            }
-            val first = current.indexOf(old)
-            if (first < 0 || current.indexOf(old, first + 1) >= 0) {
-                error("$path: old lines must match exactly once. Nothing was committed.")
-            }
-            contents[path] = current.substring(0, first) + replacement + current.substring(first + old.length)
-        }
-        if (contents.isEmpty()) error("No edits found.")
-
-        setPipelineState("COMMIT", 68, "Pushing ${contents.size} file(s) to GitHub...", running = true)
-        val tree = JSONArray()
-        contents.forEach { (path, text) ->
-            val node = JSONObject().put("path", path).put("mode", "100644").put("type", "blob")
-            if (text == null) node.put("sha", JSONObject.NULL) else node.put("content", text)
-            tree.put(node)
-        }
-        val baseTree = JSONObject(gh("GET", "/git/commits/$head")).getJSONObject("tree").getString("sha")
-        val newTree = JSONObject(
-            gh("POST", "/git/trees", JSONObject().put("base_tree", baseTree).put("tree", tree))
-        ).getString("sha")
-        val commitBody = JSONObject()
-            .put("message", "AI patch from phone: ${contents.keys.joinToString()}")
-            .put("tree", newTree)
-            .put("parents", JSONArray().put(head))
-        val commitSha = JSONObject(gh("POST", "/git/commits", commitBody)).getString("sha")
-        gh("PATCH", "/git/refs/heads/main", JSONObject().put("sha", commitSha))
-        prefs.edit().putString("reopen_from", BuildConfig.BUILD_COMMIT_SHA).apply()
-
-        setPipelineState("BUILD", 72, "Committed ${commitSha.take(7)} — waiting for Termux...", running = true)
-        ui.post { Toast.makeText(this, "Committed ${commitSha.take(7)} — tracking build", Toast.LENGTH_SHORT).show() }
-        watchBuildLoop(commitSha)
+        }.start()
     }
 
-    private fun watchBuildLoop(commitSha: String) {
-        val gen = buildGen.incrementAndGet()
+    private fun watchLocalBuildLoop(commitSha: String) {
+        val gen = watchGen.incrementAndGet()
         val shortSha = commitSha.take(7)
-        val startedMs = System.currentTimeMillis()
         Thread({
-            var termuxClaimed = false
-            var ghStepPct = 74
-            for (attempt in 1..240) {
-                if (buildGen.get() != gen || isFinishing || isDestroyed) return@Thread
-
-                // 1. Primary: Termux local phone-build.sh status via Shizuku
-                val localRaw = CloudApkAutoUpdater.readShizukuFile("/data/local/tmp/selfpatch-local-status.json")
-                if (localRaw != null) {
-                    val obj = runCatching { JSONObject(localRaw.trim()) }.getOrNull()
-                    if (obj != null) {
-                        val lSha = obj.optString("sha", "").trim()
-                        val lTs = obj.optLong("ts", 0L) * 1000L
-                        val lState = obj.optString("state", "")
-                        val lPct = obj.optInt("pct", 75)
-                        val lStep = obj.optString("step", lState)
-                        val lErr = obj.optString("error", "")
-                        val fresh = (lTs == 0L) || (lTs >= startedMs - 15_000L)
-                        val shaMatch = lSha.startsWith(shortSha, ignoreCase = true) || (lSha.isEmpty() && lState == "pulling" && fresh)
-                        if (fresh && shaMatch) {
-                            termuxClaimed = true
-                            when (lState) {
-                                "failed" -> {
-                                    val detail = if (lErr.isNotBlank()) "Termux build failed ($shortSha):\n$lErr" else "Termux build failed ($shortSha): $lStep"
-                                    setPipelineState("BUILD", 100, "Termux failed ($shortSha): $lStep", running = false, error = true, errDetail = detail)
-                                    return@Thread
-                                }
-                                "done" -> {
-                                    setPipelineState("LIVE", 100, "Termux · $lStep", running = false, done = true)
-                                    return@Thread
-                                }
-                                "installing" -> {
-                                    setPipelineState("LIVE", lPct.coerceIn(90, 99), "Termux · $lStep", running = true)
-                                }
-                                else -> {
-                                    setPipelineState("BUILD", lPct.coerceIn(72, 89), "Termux · $shortSha · $lStep", running = true)
-                                }
-                            }
-                            try { Thread.sleep(2500) } catch (_: InterruptedException) { return@Thread }
-                            continue
+            updateIndicators("warn")
+            for (attempt in 1..400) {
+                if (watchGen.get() != gen || isFinishing || isDestroyed) return@Thread
+                val st = localGet("/status")
+                if (st != null) {
+                    val state = st.optString("state", "idle")
+                    val pct = st.optInt("pct", 75)
+                    val step = st.optString("step", state)
+                    val err = st.optString("error", "")
+                    val sSha = st.optString("sha", shortSha).take(7)
+                    when (state) {
+                        "failed" -> {
+                            updateIndicators("ok")
+                            handlePipelineFailure("BUILD", "Build failed ($sSha): $step", "Termux build failed ($sSha):\n$err")
+                            return@Thread
                         }
+                        "done" -> {
+                            autoRetryCount = 0
+                            setPipelineState("LIVE", 100, step, running = false, done = true)
+                            checkLocalHealth(autoStart = false)
+                            return@Thread
+                        }
+                        "reverted" -> {
+                            autoRetryCount = 0
+                            setPipelineState("LIVE", 100, step, running = false, amber = true, errDetail = err)
+                            checkLocalHealth(autoStart = false)
+                            return@Thread
+                        }
+                        "installing" -> setPipelineState("LIVE", pct.coerceIn(90, 99), step, running = true)
+                        "reverting" -> setPipelineState("BUILD", pct.coerceIn(30, 75), step, running = true, amber = true)
+                        "pulling", "assets", "building" -> setPipelineState("BUILD", pct.coerceIn(72, 89), "$sSha · $step", running = true)
                     }
                 }
-
-                // 2. Fallback: GitHub Actions parity build (if Termux hasn't claimed within 18s)
-                val elapsed = System.currentTimeMillis() - startedMs
-                if (!termuxClaimed && elapsed >= 18_000L && (attempt % 4 == 0)) {
-                    try {
-                        val runsObj = JSONObject(gh("GET", "/actions/runs?head_sha=$commitSha&per_page=5"))
-                        val runs = runsObj.optJSONArray("workflow_runs") ?: JSONArray()
-                        var target: JSONObject? = null
-                        for (i in 0 until runs.length()) {
-                            val r = runs.getJSONObject(i)
-                            if (r.optString("name") == WORKFLOW_NAME) {
-                                target = r
-                                break
-                            }
-                        }
-                        if (target == null) {
-                            setPipelineState("BUILD", 72, "GH backup · queued $shortSha...", running = true)
-                        } else {
-                            val st = target.optString("status")
-                            val conc = target.optString("conclusion")
-                            val jobsUrl = target.optString("jobs_url")
-                            val htmlUrl = target.optString("html_url")
-                            if (st != "completed") {
-                                var activeStep = st
-                                if (jobsUrl.isNotEmpty()) {
-                                    runCatching {
-                                        val jobs = JSONObject(gh("GET", jobsUrl)).optJSONArray("jobs")
-                                        if (jobs != null && jobs.length() > 0) {
-                                            val steps = jobs.getJSONObject(0).optJSONArray("steps")
-                                            if (steps != null) {
-                                                for (j in 0 until steps.length()) {
-                                                    val sp = steps.getJSONObject(j)
-                                                    if (sp.optString("status") == "in_progress") {
-                                                        activeStep = sp.optString("name")
-                                                        ghStepPct = (74 + ((j + 1) * 14) / steps.length().coerceAtLeast(1)).coerceIn(74, 88)
-                                                        break
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                setPipelineState("BUILD", ghStepPct, "GH · $shortSha · $activeStep", running = true)
-                            } else if (conc == "success") {
-                                if (!ShizukuShell.isReady()) {
-                                    setPipelineState(
-                                        "LIVE", 92,
-                                        "GH build $shortSha green, but Shizuku is offline!",
-                                        running = false, error = true,
-                                        errDetail = "Build $shortSha succeeded, but Shizuku is offline so auto-install cannot run."
-                                    )
-                                } else {
-                                    setPipelineState("LIVE", 90, "GH $shortSha green — fetching APK...", running = true)
-                                    CloudApkAutoUpdater.checkNow(this)
-                                    ui.postDelayed({
-                                        if (buildGen.get() == gen && !isDestroyed) CloudApkAutoUpdater.checkNow(this)
-                                    }, 6000)
-                                }
-                                return@Thread
-                            } else {
-                                var failedSteps = ""
-                                if (jobsUrl.isNotEmpty()) {
-                                    runCatching {
-                                        val jobs = JSONObject(gh("GET", jobsUrl)).optJSONArray("jobs")
-                                        val bad = ArrayList<String>()
-                                        if (jobs != null) {
-                                            for (k in 0 until jobs.length()) {
-                                                val steps = jobs.getJSONObject(k).optJSONArray("steps") ?: continue
-                                                for (j in 0 until steps.length()) {
-                                                    val sp = steps.getJSONObject(j)
-                                                    if (sp.optString("conclusion") == "failure") bad.add(sp.optString("name"))
-                                                }
-                                            }
-                                        }
-                                        failedSteps = bad.joinToString(", ")
-                                    }
-                                }
-                                val shortMsg = if (failedSteps.isNotEmpty()) "GH build $conc ($shortSha): $failedSteps" else "GH build $conc ($shortSha)"
-                                val fullMsg = "$shortMsg\nWorkflow: $WORKFLOW_NAME\nLogs: $htmlUrl"
-                                setPipelineState("BUILD", 100, shortMsg, running = false, error = true, errDetail = fullMsg)
-                                return@Thread
-                            }
-                        }
-                    } catch (e: Exception) {
-                        appendLog("BUILD", "GH poll retry: ${e.message}")
-                    }
-                }
-                try { Thread.sleep(2500) } catch (_: InterruptedException) { return@Thread }
+                try { Thread.sleep(1500) } catch (_: InterruptedException) { return@Thread }
             }
-            setPipelineState("BUILD", 100, "Build watcher timed out for $shortSha", running = false, error = true)
-        }, "BuildWatch-$shortSha").apply {
-            isDaemon = true
-            start()
+            updateIndicators("ok")
+            setPipelineState("BUILD", 100, "Build watcher timed out", running = false, error = true)
+        }, "LocalBuildWatch").apply { isDaemon = true; start() }
+    }
+
+    private fun handlePipelineFailure(stage: String, shortMsg: String, fullErr: String) {
+        setPipelineState(stage, 100, shortMsg, running = false, error = true, errDetail = fullErr)
+        if (auto && autoRetryCount < MAX_AUTO_RETRIES && !shortMsg.contains("offline", ignoreCase = true)) {
+            autoRetryCount++
+            val n = autoRetryCount
+            val prompt = "[AUTO-RETRY $n/$MAX_AUTO_RETRIES] The last local patch/build failed. Fix the error below and reply with the corrected patch ending in $endMark.\n\n$fullErr"
+            ui.postDelayed({
+                if (!isFinishing && !isDestroyed && auto) {
+                    send(prompt)
+                    setPipelineState("AI", 28, "Auto-retry $n/$MAX_AUTO_RETRIES sent to AI...", running = true, amber = true)
+                }
+            }, 1200L)
+        } else if (auto && autoRetryCount >= MAX_AUTO_RETRIES) {
+            appendLog("RETRY", "Stopped at $MAX_AUTO_RETRIES/$MAX_AUTO_RETRIES retries. Tap Fix AI to retry manually.")
         }
+    }
+
+    private fun triggerPush() {
+        if (isPushing) return
+        if (unpushedCount <= 0) {
+            Toast.makeText(this, "Up to date with origin/main", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val tok = token()
+        if (tok.isEmpty()) {
+            Toast.makeText(this, "No GitHub token — tap Key", Toast.LENGTH_SHORT).show()
+            return
+        }
+        isPushing = true
+        updatePushButton()
+        appendLog("PUSH", "Pushing $unpushedCount local commit(s) in background...")
+        Thread {
+            val res = localPost("/push", JSONObject(), "X-GH-Token" to tok)
+            if (res == null || !res.optBoolean("ok", false)) {
+                isPushing = false
+                updatePushButton()
+                val err = res?.optString("error", "Daemon offline") ?: "Daemon offline"
+                appendLog("PUSH", "Push failed: $err")
+                ui.post { Toast.makeText(this, "Push failed: ${err.take(70)}", Toast.LENGTH_LONG).show() }
+                return@Thread
+            }
+            for (i in 1..60) {
+                try { Thread.sleep(1500) } catch (_: InterruptedException) { break }
+                val ps = localGet("/push-status") ?: continue
+                when (ps.optString("state")) {
+                    "done" -> {
+                        isPushing = false
+                        val sha = ps.optString("sha").take(7)
+                        appendLog("PUSH", "Pushed $sha to origin/main (LKG updated)")
+                        ui.post { Toast.makeText(this, "Pushed $sha · LKG updated", Toast.LENGTH_SHORT).show() }
+                        checkLocalHealth(autoStart = false)
+                        return@Thread
+                    }
+                    "failed" -> {
+                        isPushing = false
+                        updatePushButton()
+                        val err = ps.optString("error", "Push rejected")
+                        appendLog("PUSH", "Push failed: $err")
+                        ui.post { Toast.makeText(this, "Push failed: ${err.take(80)}", Toast.LENGTH_LONG).show() }
+                        return@Thread
+                    }
+                }
+            }
+            isPushing = false
+            updatePushButton()
+        }.start()
+    }
+
+    private fun confirmRevert() {
+        AlertDialog.Builder(this)
+            .setTitle("Revert to last pushed version?")
+            .setMessage("Resets local repo to origin/main ($remoteShort) and restores the last good APK.")
+            .setPositiveButton("Revert") { _, _ ->
+                autoRetryCount = 0
+                prefs.edit().putString("reopen_from", BuildConfig.BUILD_COMMIT_SHA).apply()
+                setPipelineState("BUILD", 40, "Reverting to $remoteShort...", running = true, amber = true)
+                Thread {
+                    val res = localPost("/revert")
+                    if (res == null || !res.optBoolean("ok", false)) {
+                        setPipelineState("BUILD", 100, "Revert failed: daemon offline", running = false, error = true)
+                    } else {
+                        watchLocalBuildLoop(remoteShort)
+                    }
+                }.start()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 }
