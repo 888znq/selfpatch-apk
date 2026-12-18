@@ -341,14 +341,23 @@ object CloudApkAutoUpdater {
 
     private fun launchDetachedInstall(pkg: String, repo: String, tmpApk: String): Boolean {
         val scriptPath = "/data/local/tmp/$repo-cloud-install.sh"
+        val lg = "/data/local/tmp/$repo-cloud-install.log"
         val script = buildString {
             appendLine("#!/system/bin/sh")
             appendLine("sleep 1")
-            appendLine("if pm install -r -g '$tmpApk' || pm install -r -d -g '$tmpApk'; then")
-            appendLine("  rm -f '$tmpApk'")
-            appendLine("  am start -n '$pkg/com.selfpatch.app.MainActivity'")
-            appendLine("else")
-            appendLine("  rm -f '$tmpApk'")
+            appendLine("OK=0")
+            appendLine("echo 'install start' > '$lg'")
+            appendLine("if pm install -r -g '$tmpApk' >>'$lg' 2>&1 || pm install -r -d -g '$tmpApk' >>'$lg' 2>&1; then")
+            appendLine("  OK=1")
+            appendLine("elif grep -q -e INCOMPATIBLE -e 'signatures do not match' -e SIGNATURE '$lg'; then")
+            appendLine("  echo 'signature mismatch -> uninstall + clean install' >>'$lg'")
+            appendLine("  pm uninstall '$pkg' >>'$lg' 2>&1")
+            appendLine("  if pm install -g '$tmpApk' >>'$lg' 2>&1; then OK=1; fi")
+            appendLine("fi")
+            appendLine("rm -f '$tmpApk'")
+            appendLine("if [ \"\$OK\" = 1 ]; then")
+            appendLine("  sleep 2")
+            appendLine("  am start -n '$pkg/com.selfpatch.app.MainActivity' >>'$lg' 2>&1")
             appendLine("fi")
             appendLine("rm -f '$scriptPath'")
         }
@@ -789,16 +798,16 @@ class AiPatchActivity : Activity() {
         }
         gitPill = TextView(this).apply {
             text = "● GIT"
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.parseColor("#FF80AB"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setPadding(dp(6), dp(2), dp(6), dp(2))
-            background = pillDrawable(0x441E293B, 0x44FFFFFF, 4)
+            background = pillDrawable(0x7FE91E63, 0x7FFF80AB, 4)
             setOnClickListener { loadTokenFromFirebase(true) }
         }
         stageNoteView = TextView(this).apply {
-            text = "Ready · ${BuildConfig.BUILD_COMMIT_SHA.take(7)}"
-            setTextColor(Color.parseColor("#94A3B8"))
+            text = "Ready ✦ v${BuildConfig.VERSION_NAME} · ${BuildConfig.BUILD_COMMIT_SHA.take(7)}"
+            setTextColor(Color.parseColor("#FF2DAA"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.MONOSPACE
             gravity = Gravity.END
