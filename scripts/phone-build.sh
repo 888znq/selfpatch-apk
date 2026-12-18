@@ -156,7 +156,7 @@ daemon() {
     local old_pid
     old_pid=$(cat "$PID_FILE" 2>/dev/null || true)
     if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
-      if curl -sf --max-time 2 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+      if curl -sf --max-time 2 "http://127.0.0.1:${PORT}/hot-manifest" >/dev/null 2>&1; then
         echo "Daemon already running (pid=$old_pid)."
         exit 0
       fi
@@ -166,17 +166,18 @@ daemon() {
   mkdir -p "$TMPDIR"
   [ -f "$SRC/local.properties" ] || echo "sdk.dir=$SDK" > "$SRC/local.properties"
   exec "$PY_BIN" -u - "$SRC" "$HOME" "$GRADLE" "$ME" "$STATUS_FILE" "$LKG_REMOTE" "$PORT" <<'PY_DAEMON'
+import hashlib
 import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 SRC, HOME, GRADLE, ME, STATUS_FILE, LKG_REMOTE, PORT_S = sys.argv[1:8]
 PORT = int(PORT_S)
@@ -184,6 +185,8 @@ REPO_URL = "https://github.com/888znq/selfpatch-apk.git"
 RISH_DEX = os.path.join(HOME, "rish_shizuku.dex")
 LKG_LOCAL = os.path.join(HOME, "last-good.apk")
 LKG_SHA_FILE = os.path.join(HOME, ".last_good_sha")
+HOT_MANIFEST_FILE = os.path.join(HOME, ".hot_manifest.json")
+ASSETS_PREFIX = "app/src/main/assets/"
 APK_REL = os.path.join("app", "build", "outputs", "apk", "release", "app-release.apk")
 REVERT_FLAG = "/data/local/tmp/selfpatch-reverted-flag"
 CODE_EXT = (".kt", ".kts", ".xml", ".js", ".html", ".css", ".json", ".yml", ".properties", ".sh")
@@ -192,6 +195,7 @@ START_TS = time.time()
 build_lock = threading.Lock()
 state_lock = threading.Lock()
 push_lock = threading.Lock()
+hot_lock = threading.Lock()
 active_proc = None
 cancel_requested = False
 last_built_sha = ""
@@ -200,6 +204,7 @@ last_mirror_key = ""
 build_state = {
     "sha": "",
     "state": "idle",
+    "mode": "build",
     "pct": 0,
     "step": "Ready",
     "error": "",
@@ -213,6 +218,51 @@ push_state = {
     "error": "",
     "ts": int(time.time()),
 }
+
+def load_hot_manifest():
+    try:
+        with open(HOT_MANIFEST_FILE, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+            if isinstance(obj, dict) and isinstance(obj.get("files"), dict):
+                return {"gen": int(obj.get("gen", 0)), "sha": str(obj.get("sha", "")), "files": dict(obj["files"])}
+    except Exception:
+        pass
+    return {"gen": 0, "sha": "", "files": {}}
+
+hot_state = load_hot_manifest()
+
+def save_hot_manifest_locked():
+    try:
+        tmp = HOT_MANIFEST_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(hot_state, f)
+        os.replace(tmp, HOT_MANIFEST_FILE)
+    except Exception:
+        pass
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(65536)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+def needs_apk_build(paths):
+    for p in paths:
+        norm = str(p or "").replace("\\", "/").lstrip("/")
+        if not norm:
+            continue
+        if norm.startswith(ASSETS_PREFIX):
+            continue
+        if norm.startswith("scripts/") or norm.startswith(".github/"):
+            continue
+        if norm.endswith((".md", ".txt")):
+            continue
+        return True
+    return False
 
 def read_text(path):
     try:
@@ -266,6 +316,27 @@ def shizuku_ready():
     rc, out, _ = rish("id", timeout=4)
     return rc == 0 and "uid=2000" in out
 
+def broadcast_hot_push(sha, asset_files, gen):
+    def fire():
+        short = (sha or "")[:7]
+        csv = ",".join(asset_files[:12]).replace("'", "").replace('"', "")
+        cmd = (
+            f"am broadcast -a com.selfpatch.app.HOT_PUSH_APPLIED "
+            f"--es sha '{short}' --es files '{csv}' --ei gen {int(gen)} "
+            f"-p com.selfpatch.app >/dev/null 2>&1"
+        )
+        rish(cmd, timeout=8)
+    threading.Thread(target=fire, daemon=True).start()
+
+def clear_hot_overrides(sha=""):
+    with hot_lock:
+        hot_state["files"] = {}
+        hot_state["gen"] = int(hot_state.get("gen", 0)) + 1
+        hot_state["sha"] = sha
+        gen = hot_state["gen"]
+        save_hot_manifest_locked()
+    return gen
+
 def mirror_status(snap):
     global last_mirror_key
     key = f"{snap['sha']}|{snap['state']}|{snap['pct']}|{snap['step']}"
@@ -275,12 +346,14 @@ def mirror_status(snap):
     payload = (json.dumps(snap) + "\n").encode("utf-8")
     rish(f"cat > {STATUS_FILE}.tmp && mv {STATUS_FILE}.tmp {STATUS_FILE} && chmod 644 {STATUS_FILE}", input_bytes=payload, timeout=8)
 
-def set_status(sha=None, state=None, pct=None, step=None, error=None, mirror=True):
+def set_status(sha=None, state=None, pct=None, step=None, error=None, mode=None, mirror=True):
     now = int(time.time())
     with state_lock:
         prev_state = build_state["state"]
         if sha is not None:
             build_state["sha"] = sha
+        if mode is not None:
+            build_state["mode"] = mode
         if state is not None:
             build_state["state"] = state
             if state in ("pulling", "assets", "building", "installing", "reverting") and prev_state not in ("pulling", "assets", "building", "installing", "reverting"):
@@ -313,11 +386,12 @@ def check_crash_revert_flag():
         _, raw_st, _ = rish(f"cat {STATUS_FILE} 2>/dev/null", timeout=4)
         git(["reset", "-q", "--hard", "origin/main"])
         git(["clean", "-q", "-fd", "-e", "local.properties", "-e", "app/libs/sherpa-onnx-2.0.3.aar", "-e", "app/src/main/assets/tier0_kws"])
+        clear_hot_overrides(git_out(["rev-parse", "HEAD"]))
         try:
             obj = json.loads(raw_st.strip())
-            set_status(sha=obj.get("sha", ""), state="reverted", pct=100, step=obj.get("step", "Auto-reverted"), error=obj.get("error", ""), mirror=False)
+            set_status(sha=obj.get("sha", ""), state="reverted", pct=100, step=obj.get("step", "Auto-reverted"), error=obj.get("error", ""), mode="build", mirror=False)
         except Exception:
-            set_status(sha=git_out(["rev-parse", "HEAD"]), state="reverted", pct=100, step="Auto-reverted after crash", error="Restored last good APK after crash.", mirror=False)
+            set_status(sha=git_out(["rev-parse", "HEAD"]), state="reverted", pct=100, step="Auto-reverted after crash", error="Restored last good APK after crash.", mode="build", mirror=False)
 
 def save_lkg(apk_path, sha):
     if not os.path.isfile(apk_path) or not sha:
@@ -333,11 +407,11 @@ def save_lkg(apk_path, sha):
 
 def install_apk_and_launch(apk_path, sha, is_revert=False):
     remote = "/data/local/tmp/selfpatch-phone.apk"
-    set_status(sha=sha, state="installing", pct=93, step="Streaming APK to Shizuku...")
+    set_status(sha=sha, state="installing", pct=93, step="Streaming APK to Shizuku...", mode="build")
     rc, _, err = rish(f"cat > {remote}", input_file=apk_path, timeout=45)
     if rc != 0:
         return False, f"Failed streaming APK via Shizuku: {err}"
-    set_status(sha=sha, state="installing", pct=96, step="pm install -r -g...")
+    set_status(sha=sha, state="installing", pct=96, step="pm install -r -g...", mode="build")
     rc, out, err = rish(f"pm install -r -g {remote} || pm install -r -d -g {remote}", timeout=90)
     combined = (out + "\n" + err).strip()
     if "Success" not in combined:
@@ -356,7 +430,6 @@ def install_apk_and_launch(apk_path, sha, is_revert=False):
     )
     rish(rearm, timeout=15)
 
-    # Crash-loop safety net for unpushed local builds
     lkg_sha = read_text(LKG_SHA_FILE)
     if not is_revert and lkg_sha and sha and sha != lkg_sha:
         cw = f"""#!/system/bin/sh
@@ -395,17 +468,17 @@ def run_build_locked(sha, save_as_lkg=False, is_revert=False):
     global active_proc, last_built_sha
     t0 = time.time()
     short = sha[:7] if sha else "local"
-    set_status(sha=sha, state="assets", pct=74, step="Checking Tier 0 KWS assets...", error="")
+    set_status(sha=sha, state="assets", pct=74, step="Checking Tier 0 KWS assets...", error="", mode="build")
     ar = subprocess.run(["bash", ME, "assets"], capture_output=True, text=True, timeout=300)
     if cancel_requested:
-        set_status(sha=sha, state="idle", pct=0, step="Build cancelled", error="")
+        set_status(sha=sha, state="idle", pct=0, step="Build cancelled", error="", mode="build")
         return
     if ar.returncode != 0:
         err = (ar.stderr or ar.stdout or "prepare_assets failed")[-1200:]
-        set_status(sha=sha, state="failed", pct=100, step="KWS asset prep failed", error=err)
+        set_status(sha=sha, state="failed", pct=100, step="KWS asset prep failed", error=err, mode="build")
         return
 
-    set_status(sha=sha, state="building", pct=76, step="Gradle configure...")
+    set_status(sha=sha, state="building", pct=76, step="Gradle configure...", mode="build")
     ver_code = str(int(time.time()) // 60)
     cmd = [
         GRADLE, "assembleRelease",
@@ -436,13 +509,13 @@ def run_build_locked(sha, save_as_lkg=False, is_revert=False):
                 for tok, pct, label in milestones:
                     if tok in line and tok not in seen_ms:
                         seen_ms.add(tok)
-                        set_status(sha=sha, state="building", pct=pct, step=label)
+                        set_status(sha=sha, state="building", pct=pct, step=label, mode="build")
         rc = proc.wait()
     finally:
         active_proc = None
 
     if cancel_requested:
-        set_status(sha=sha, state="idle", pct=0, step="Build cancelled", error="")
+        set_status(sha=sha, state="idle", pct=0, step="Build cancelled", error="", mode="build")
         return
 
     if rc != 0:
@@ -450,7 +523,7 @@ def run_build_locked(sha, save_as_lkg=False, is_revert=False):
         errs = [l for l in lines if err_rx.search(l)][:20]
         if not errs:
             errs = lines[-20:]
-        set_status(sha=sha, state="failed", pct=100, step=f"Gradle failed ({short})", error="\n".join(errs))
+        set_status(sha=sha, state="failed", pct=100, step=f"Gradle failed ({short})", error="\n".join(errs), mode="build")
         return
 
     apk_path = os.path.join(SRC, APK_REL)
@@ -459,13 +532,16 @@ def run_build_locked(sha, save_as_lkg=False, is_revert=False):
     if save_as_lkg or (sha and remote_sha and sha == remote_sha):
         save_lkg(apk_path, sha)
 
+    # New APK now contains all committed assets; clear stale hot overrides cleanly
+    clear_hot_overrides(sha)
+
     ok, msg = install_apk_and_launch(apk_path, sha, is_revert=is_revert)
     if not ok:
-        set_status(sha=sha, state="failed", pct=100, step="Install failed", error=msg)
+        set_status(sha=sha, state="failed", pct=100, step="Install failed", error=msg, mode="build")
         return
     elapsed = int(time.time() - t0)
     verb = "Reverted" if is_revert else "Installed"
-    set_status(sha=sha, state="done", pct=100, step=f"{verb} {short} in {elapsed}s", error="")
+    set_status(sha=sha, state="done", pct=100, step=f"{verb} {short} in {elapsed}s", error="", mode="build")
 
 def start_build_async(sha):
     def worker():
@@ -477,6 +553,16 @@ def start_build_async(sha):
             run_build_locked(sha)
         finally:
             build_lock.release()
+    threading.Thread(target=worker, daemon=True).start()
+
+def schedule_self_reload():
+    def worker():
+        time.sleep(0.8)
+        subprocess.Popen(
+            ["sh", "-c", f"sleep 1; nohup bash '{ME}' daemon </dev/null >>'{HOME}/.daemon.log' 2>&1 &"],
+            start_new_session=True,
+        )
+        os._exit(0)
     threading.Thread(target=worker, daemon=True).start()
 
 def handle_pull(requests):
@@ -560,7 +646,8 @@ def handle_pull(requests):
         used += len(block)
     return "".join(chunks)
 
-def handle_apply(patch_text, auto_build=True, message=None):
+def handle_apply(patch_text, auto_build=True, message=None, force_build=False):
+    t0 = time.time()
     st = get_status()["state"]
     if st in ("pulling", "assets", "building", "installing", "reverting") or build_lock.locked():
         return {"ok": False, "stage": "CHECK", "error": "A build or revert is already in progress."}
@@ -627,16 +714,63 @@ def handle_apply(patch_text, auto_build=True, message=None):
     if git(["diff", "--cached", "--quiet"]).returncode == 0:
         return {"ok": False, "stage": "CHECK", "error": "Patch produced no changes."}
     changed = list(staged.keys())
-    msg = message or f"local: {', '.join(changed[:4])}"
+    is_hot = (not force_build) and (not needs_apk_build(changed))
+    msg = message or f"{'hot' if is_hot else 'local'}: {', '.join(changed[:4])}"
     cr = git(["commit", "-m", msg])
     if cr.returncode != 0:
         return {"ok": False, "stage": "CHECK", "error": f"git commit failed: {(cr.stderr or cr.stdout)[:300]}"}
     sha = git_out(["rev-parse", "HEAD"])
     unpushed = int(git_out(["rev-list", "--count", "origin/main..HEAD"], "0") or "0")
+
+    if is_hot:
+        asset_files = []
+        with hot_lock:
+            for p in changed:
+                norm = p.replace("\\", "/").lstrip("/")
+                if norm.startswith(ASSETS_PREFIX):
+                    rel = norm[len(ASSETS_PREFIX):]
+                    full = os.path.join(SRC, norm)
+                    if os.path.isfile(full):
+                        hot_state["files"][rel] = file_sha256(full)
+                    else:
+                        hot_state["files"].pop(rel, None)
+                    asset_files.append(rel)
+            hot_state["gen"] = int(hot_state.get("gen", 0)) + 1
+            hot_state["sha"] = sha
+            hot_gen = hot_state["gen"]
+            save_hot_manifest_locked()
+
+        if "scripts/phone-build.sh" in changed:
+            pb_src = os.path.join(SRC, "scripts", "phone-build.sh")
+            if os.path.isfile(pb_src):
+                chk = subprocess.run(["bash", "-n", pb_src], capture_output=True)
+                if chk.returncode == 0:
+                    shutil.copyfile(pb_src, ME)
+                    os.chmod(ME, 0o755)
+                    schedule_self_reload()
+
+        if asset_files:
+            broadcast_hot_push(sha, asset_files, hot_gen)
+
+        ms = int((time.time() - t0) * 1000)
+        set_status(sha=sha, state="done", pct=100, step=f"HOT PUSH {sha[:7]} ({len(changed)} file) in {ms}ms", error="", mode="hot", mirror=False)
+        return {
+            "ok": True,
+            "mode": "hot",
+            "hot": True,
+            "hotGen": hot_gen,
+            "sha": sha,
+            "shortSha": sha[:7],
+            "changed": changed,
+            "assetFiles": asset_files,
+            "unpushedCount": unpushed,
+            "elapsedMs": ms,
+        }
+
     if auto_build:
-        set_status(sha=sha, state="assets", pct=72, step=f"Committed {sha[:7]} — starting build...", error="")
+        set_status(sha=sha, state="assets", pct=72, step=f"Committed {sha[:7]} - starting build...", error="", mode="build")
         start_build_async(sha)
-    return {"ok": True, "sha": sha, "shortSha": sha[:7], "changed": changed, "unpushedCount": unpushed}
+    return {"ok": True, "mode": "build", "hot": False, "sha": sha, "shortSha": sha[:7], "changed": changed, "unpushedCount": unpushed}
 
 def start_push_async(token):
     def worker():
@@ -677,8 +811,18 @@ def start_push_async(token):
                     pass
     threading.Thread(target=worker, daemon=True).start()
 
-def start_revert_async():
+def handle_revert():
     global cancel_requested
+    diff_files = [l.strip() for l in git_out(["diff", "--name-only", "origin/main..HEAD"]).splitlines() if l.strip()]
+    if diff_files and (not needs_apk_build(diff_files)) and (not build_lock.locked()):
+        git(["reset", "-q", "--hard", "origin/main"])
+        git(["clean", "-q", "-fd", "-e", "local.properties", "-e", "app/libs/sherpa-onnx-2.0.3.aar", "-e", "app/src/main/assets/tier0_kws"])
+        target = git_out(["rev-parse", "HEAD"])
+        gen = clear_hot_overrides(target)
+        broadcast_hot_push(target, ["hot_theme.json"], gen)
+        set_status(sha=target, state="done", pct=100, step=f"Hot-reverted to {target[:7]}", error="", mode="hot", mirror=False)
+        return {"ok": True, "mode": "hot", "sha": target}
+
     cancel_requested = True
     proc = active_proc
     if proc is not None:
@@ -690,21 +834,23 @@ def start_revert_async():
         global cancel_requested
         with build_lock:
             cancel_requested = False
-            set_status(state="reverting", pct=40, step="Resetting to origin/main...", error="")
+            set_status(state="reverting", pct=40, step="Resetting to origin/main...", error="", mode="build")
             git(["fetch", "-q", "origin", "main"], timeout=30)
             git(["reset", "-q", "--hard", "origin/main"])
             git(["clean", "-q", "-fd", "-e", "local.properties", "-e", "app/libs/sherpa-onnx-2.0.3.aar", "-e", "app/src/main/assets/tier0_kws"])
             target = git_out(["rev-parse", "HEAD"])
+            clear_hot_overrides(target)
             lkg_sha = read_text(LKG_SHA_FILE)
             if os.path.isfile(LKG_LOCAL) and lkg_sha and lkg_sha == target:
                 ok, msg = install_apk_and_launch(LKG_LOCAL, target, is_revert=True)
                 if ok:
-                    set_status(sha=target, state="done", pct=100, step=f"Reverted to {target[:7]}", error="")
+                    set_status(sha=target, state="done", pct=100, step=f"Reverted to {target[:7]}", error="", mode="build")
                 else:
-                    set_status(sha=target, state="failed", pct=100, step="Revert install failed", error=msg)
+                    set_status(sha=target, state="failed", pct=100, step="Revert install failed", error=msg, mode="build")
             else:
                 run_build_locked(target, save_as_lkg=True, is_revert=True)
     threading.Thread(target=worker, daemon=True).start()
+    return {"ok": True, "mode": "build"}
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -728,16 +874,24 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
-        if self.path == "/health":
+        parsed = urlparse(self.path)
+        p = parsed.path
+        if p == "/health":
             check_crash_revert_flag()
             head = git_out(["rev-parse", "HEAD"])
             remote = git_out(["rev-parse", "origin/main"])
             unpushed = int(git_out(["rev-list", "--count", "origin/main..HEAD"], "0") or "0")
             lkg_sha = read_text(LKG_SHA_FILE)
             st = get_status()
+            with hot_lock:
+                h_gen = hot_state["gen"]
+                h_cnt = len(hot_state["files"])
             self.send_json({
                 "ok": True,
                 "ready": True,
+                "hotPushReady": True,
+                "hotGen": h_gen,
+                "hotFileCount": h_cnt,
                 "building": st["state"] in ("pulling", "assets", "building", "installing", "reverting"),
                 "headSha": head,
                 "shortSha": head[:7],
@@ -750,38 +904,68 @@ class Handler(BaseHTTPRequestHandler):
                 "uptimeSec": int(time.time() - START_TS),
                 "lastStatus": st,
             })
-        elif self.path == "/map":
+        elif p == "/hot-manifest":
+            with hot_lock:
+                snap = {"ok": True, "gen": hot_state["gen"], "sha": hot_state["sha"], "files": dict(hot_state["files"])}
+            self.send_json(snap)
+        elif p == "/hot-file":
+            qs = parse_qs(parsed.query)
+            rel = (qs.get("path") or [""])[0].replace("\\", "/").lstrip("/")
+            if not rel or ".." in rel.split("/"):
+                self.send_json({"ok": False, "error": "invalid path"}, 400)
+                return
+            assets_root = os.path.normpath(os.path.join(SRC, "app", "src", "main", "assets"))
+            full = os.path.normpath(os.path.join(assets_root, rel))
+            if not full.startswith(assets_root) or not os.path.isfile(full):
+                self.send_json({"ok": False, "error": "not found"}, 404)
+                return
+            with open(full, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+        elif p == "/map":
             head = git_out(["rev-parse", "HEAD"])
             r = git(["ls-files"], timeout=15)
-            files = [p for p in r.stdout.splitlines() if p.endswith(CODE_EXT)] if r.returncode == 0 else []
+            files = [f for f in r.stdout.splitlines() if f.endswith(CODE_EXT)] if r.returncode == 0 else []
             self.send_json({"ok": True, "headSha": head, "files": files})
-        elif self.path == "/status":
+        elif p == "/status":
             check_crash_revert_flag()
             self.send_json(get_status())
-        elif self.path == "/push-status":
+        elif p == "/push-status":
             with push_lock:
                 self.send_json(dict(push_state))
         else:
             self.send_json({"ok": False, "error": "not found"}, 404)
 
     def do_POST(self):
-        if self.path == "/pull":
+        parsed = urlparse(self.path)
+        p = parsed.path
+        if p == "/pull":
             body = self.read_json()
             reqs = body.get("requests") or []
             self.send_json({"ok": True, "text": handle_pull(reqs)})
-        elif self.path == "/apply":
+        elif p == "/apply":
             body = self.read_json()
-            res = handle_apply(body.get("patchText", ""), bool(body.get("autoBuild", True)), body.get("message"))
+            res = handle_apply(
+                body.get("patchText", ""),
+                bool(body.get("autoBuild", True)),
+                body.get("message"),
+                bool(body.get("forceBuild", False)),
+            )
             self.send_json(res)
-        elif self.path == "/build":
+        elif p == "/build":
             if build_lock.locked():
                 self.send_json({"ok": False, "error": "already building"}, 409)
                 return
             sha = git_out(["rev-parse", "HEAD"])
-            set_status(sha=sha, state="assets", pct=72, step=f"Queued {sha[:7]}...", error="")
+            set_status(sha=sha, state="assets", pct=72, step=f"Queued {sha[:7]}...", error="", mode="build")
             start_build_async(sha)
             self.send_json({"ok": True, "sha": sha, "shortSha": sha[:7]})
-        elif self.path == "/push":
+        elif p == "/push":
             tok = (self.headers.get("X-GH-Token") or "").strip()
             if not tok:
                 self.send_json({"ok": False, "error": "missing X-GH-Token header"}, 400)
@@ -792,16 +976,14 @@ class Handler(BaseHTTPRequestHandler):
                     return
             start_push_async(tok)
             self.send_json({"ok": True})
-        elif self.path == "/revert":
-            start_revert_async()
-            self.send_json({"ok": True})
+        elif p == "/revert":
+            self.send_json(handle_revert())
         else:
             self.send_json({"ok": False, "error": "not found"}, 404)
 
 class ReuseServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
-# Background refresh of origin/main on startup + snapshot LKG if matching
 git(["fetch", "-q", "origin", "main"], timeout=20)
 check_crash_revert_flag()
 if not os.path.isfile(LKG_LOCAL):
@@ -811,7 +993,7 @@ if not os.path.isfile(LKG_LOCAL):
     if h0 and h0 == r0 and os.path.isfile(apk0):
         save_lkg(apk0, h0)
 
-print(f"SelfPatch daemon listening on 127.0.0.1:{PORT}", flush=True)
+print(f"SelfPatch HotPush daemon listening on 127.0.0.1:{PORT}", flush=True)
 ReuseServer(("127.0.0.1", PORT), Handler).serve_forever()
 PY_DAEMON
 }

@@ -1284,6 +1284,7 @@ class AiPatchActivity : Activity() {
                         "To change code, reply with ONE code block:",
                         "${fileTag}PATH_HERE${fileTail}\nOLD_LINES_HERE\n$splitMark\nNEW_LINES_HERE",
                         "Put $blockMark between edits. Directly after the code block write $endMark on its own line.",
+                        "HOT PUSH: Edits only touching app/src/main/assets/** (including app/src/main/assets/hot_theme.json for instant orb/galaxy colors, stars, dust & meteors) or scripts/ reflect INSTANTLY in <1s with zero Gradle build. Only .kt/.xml/.kts changes trigger full build + install + reopen.",
                         "Files (${fileList.size}):\n${fileList.joinToString("\n")}",
                         "Reply only: ready."
                     ).joinToString("\n\n")
@@ -1456,15 +1457,25 @@ class AiPatchActivity : Activity() {
                     handlePipelineFailure("CHECK", "Patch mismatch", err)
                     return@Thread
                 }
-                prefs.edit()
+                val isHot = res.optBoolean("hot", false) || res.optString("mode") == "hot"
+                val ed = prefs.edit()
                     .putStringSet("done", HashSet(prefs.getStringSet("done", emptySet()).orEmpty()).apply { add(sig) })
-                    .putString("reopen_from", BuildConfig.BUILD_COMMIT_SHA)
-                    .apply()
+                if (!isHot) ed.putString("reopen_from", BuildConfig.BUILD_COMMIT_SHA)
+                ed.apply()
                 unpushedCount = res.optInt("unpushedCount", unpushedCount + 1)
                 updatePushButton()
                 val sha = res.optString("sha")
-                setPipelineState("BUILD", 72, "Local ${sha.take(7)} — starting build...", running = true)
-                watchLocalBuildLoop(sha)
+                if (isHot) {
+                    autoRetryCount = 0
+                    val nChanged = res.optJSONArray("changed")?.length() ?: 1
+                    setPipelineState("LIVE", 92, "HOT PUSH ${sha.take(7)} - syncing live...", running = true)
+                    HotPushManager.syncFromDaemon(applicationContext, showToast = true) {
+                        setPipelineState("LIVE", 100, "HOT PUSH ${sha.take(7)} ($nChanged file) - live!", running = false, done = true)
+                    }
+                } else {
+                    setPipelineState("BUILD", 72, "Local ${sha.take(7)} - starting build...", running = true)
+                    watchLocalBuildLoop(sha)
+                }
             } finally {
                 busy = false
             }
@@ -1595,6 +1606,11 @@ class AiPatchActivity : Activity() {
                     val res = localPost("/revert")
                     if (res == null || !res.optBoolean("ok", false)) {
                         setPipelineState("BUILD", 100, "Revert failed: daemon offline", running = false, error = true)
+                    } else if (res.optString("mode") == "hot") {
+                        HotPushManager.syncFromDaemon(applicationContext, showToast = true) {
+                            setPipelineState("LIVE", 100, "Hot-reverted to $remoteShort", running = false, done = true)
+                            checkLocalHealth(autoStart = false)
+                        }
                     } else {
                         watchLocalBuildLoop(remoteShort)
                     }
