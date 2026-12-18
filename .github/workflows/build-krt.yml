@@ -1,0 +1,33 @@
+name: Build Kotlin runtime pack
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Build runtime pack
+        run: python3 scripts/build-krt.py
+
+      - name: Publish runtime pack to release krt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view krt >/dev/null 2>&1; then
+            gh release upload krt out/sp-krt.zip --clobber
+          else
+            gh release create krt out/sp-krt.zip --title "Kotlin runtime pack" --notes "Termux OpenJDK 17 + Kotlin compiler for on-device Level 2" --latest=false
+          fi
