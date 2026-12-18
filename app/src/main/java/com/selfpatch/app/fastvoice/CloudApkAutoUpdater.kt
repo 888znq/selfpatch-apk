@@ -212,15 +212,22 @@ object CloudApkAutoUpdater {
         }
 
         val lastUpdateMs = getInstalledUpdateTimeMs(ctx)
-        if (remoteTs > 0L && lastUpdateMs > 0L && remoteTs <= lastUpdateMs - 5_000L) return
+        if (remoteTs > 0L && lastUpdateMs > 0L && remoteTs <= lastUpdateMs - 5_000L) {
+            emitStatus("LIVE", 100, "SKIP ${sha.take(7)}: push ts $remoteTs <= installed ts $lastUpdateMs")
+            return
+        }
 
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val lastSha = prefs.getString(KEY_LAST_ATTEMPT_SHA, "").orEmpty()
         val lastMs = prefs.getLong(KEY_LAST_ATTEMPT_MS, 0L)
-        if (lastSha.equals(sha, ignoreCase = true) && (System.currentTimeMillis() - lastMs) < RETRY_COOLDOWN_MS) return
+        if (lastSha.equals(sha, ignoreCase = true) && (System.currentTimeMillis() - lastMs) < RETRY_COOLDOWN_MS) {
+            emitStatus("LIVE", 100, "SKIP ${sha.take(7)}: retry cooldown active (already attempted)")
+            return
+        }
 
         if (!ShizukuShell.isReady()) {
             Log.w(TAG, "Cloud update available ($repo @ ${sha.take(7)} v$remoteVerCode) but Shizuku is offline")
+            emitStatus("LIVE", 90, "Update ${sha.take(7)} found but Shizuku is OFFLINE or permission not granted", true)
             return
         }
 
@@ -245,7 +252,28 @@ object CloudApkAutoUpdater {
             runCatching { apkFile.delete() }
 
             emitStatus("LIVE", 99, "Installing v$remoteVerCode via Shizuku...")
-            launchDetachedInstall(ctx.packageName, repo, tmpApk)
+            val launched = launchDetachedInstall(ctx.packageName, repo, tmpApk)
+            if (!launched) {
+                emitStatus("LIVE", 98, "Install script could not be launched via Shizuku", true)
+            } else {
+                // Diagnostics: on a successful install this process gets killed by the update itself.
+                // If we are still alive after the script finishes, show the pm install log on screen.
+                val logPath = "/data/local/tmp/$repo-cloud-install.log"
+                var waited = 0
+                var lastTxt = ""
+                while (waited < 60) {
+                    try { Thread.sleep(2000L) } catch (_: InterruptedException) { break }
+                    waited += 2
+                    lastTxt = readShizukuFile(logPath)?.trim().orEmpty()
+                    if (lastTxt.contains("DONE ok=")) break
+                }
+                val tail = lastTxt.takeLast(350).replace('\n', ' ')
+                when {
+                    lastTxt.contains("DONE ok=0") -> emitStatus("LIVE", 98, "INSTALL FAILED: $tail", true)
+                    lastTxt.isEmpty() -> emitStatus("LIVE", 98, "Install script left no log (script never ran?)", true)
+                    !lastTxt.contains("DONE ok=") -> emitStatus("LIVE", 98, "Install still pending after 60s: $tail", true)
+                }
+            }
         } finally {
             installing.set(false)
         }
@@ -347,6 +375,7 @@ object CloudApkAutoUpdater {
             appendLine("sleep 1")
             appendLine("OK=0")
             appendLine("echo 'install start' > '$lg'")
+            appendLine("dumpsys package '$pkg' | grep -m1 versionCode >>'$lg' 2>&1")
             appendLine("if pm install -r -g '$tmpApk' >>'$lg' 2>&1 || pm install -r -d -g '$tmpApk' >>'$lg' 2>&1; then")
             appendLine("  OK=1")
             appendLine("elif grep -q -e INCOMPATIBLE -e 'signatures do not match' -e SIGNATURE '$lg'; then")
@@ -359,6 +388,7 @@ object CloudApkAutoUpdater {
             appendLine("  sleep 2")
             appendLine("  am start -n '$pkg/com.selfpatch.app.MainActivity' >>'$lg' 2>&1")
             appendLine("fi")
+            appendLine("echo \"DONE ok=\$OK\" >>'$lg'")
             appendLine("rm -f '$scriptPath'")
         }
         if (!streamBytesToShizuku(script.toByteArray(Charsets.UTF_8), scriptPath, "755")) return false
