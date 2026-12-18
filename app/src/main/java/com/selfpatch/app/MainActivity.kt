@@ -229,6 +229,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        com.selfpatch.app.fastvoice.HotPushManager.syncFromDaemon(applicationContext, showToast = false)
         refreshSystemBadgesAsync()
         refreshSavedMultiStepList()
         TeachOverlayController.attach(this)

@@ -312,9 +312,35 @@ def rish(cmd, input_bytes=None, input_file=None, timeout=60):
     except Exception as e:
         return 1, "", str(e)
 
+shizuku_cache = {"ready": False, "ts": 0.0, "inflight": False}
+shizuku_cache_lock = threading.Lock()
+
 def shizuku_ready():
     rc, out, _ = rish("id", timeout=4)
-    return rc == 0 and "uid=2000" in out
+    ok = rc == 0 and "uid=2000" in out
+    with shizuku_cache_lock:
+        shizuku_cache["ready"] = ok
+        shizuku_cache["ts"] = time.time()
+        shizuku_cache["inflight"] = False
+    return ok
+
+def refresh_shizuku_async():
+    with shizuku_cache_lock:
+        if shizuku_cache["inflight"]:
+            return
+        shizuku_cache["inflight"] = True
+    def worker():
+        shizuku_ready()
+    threading.Thread(target=worker, daemon=True).start()
+
+def shizuku_ready_cached(max_age=15.0):
+    now = time.time()
+    with shizuku_cache_lock:
+        val = shizuku_cache["ready"]
+        age = now - shizuku_cache["ts"]
+    if age > max_age:
+        refresh_shizuku_async()
+    return val
 
 def broadcast_hot_push(sha, asset_files, gen):
     def fire():
@@ -344,7 +370,9 @@ def mirror_status(snap):
         return
     last_mirror_key = key
     payload = (json.dumps(snap) + "\n").encode("utf-8")
-    rish(f"cat > {STATUS_FILE}.tmp && mv {STATUS_FILE}.tmp {STATUS_FILE} && chmod 644 {STATUS_FILE}", input_bytes=payload, timeout=8)
+    def _send():
+        rish(f"cat > {STATUS_FILE}.tmp && mv {STATUS_FILE}.tmp {STATUS_FILE} && chmod 644 {STATUS_FILE}", input_bytes=payload, timeout=8)
+    threading.Thread(target=_send, daemon=True).start()
 
 def set_status(sha=None, state=None, pct=None, step=None, error=None, mode=None, mirror=True):
     now = int(time.time())
@@ -877,7 +905,6 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         p = parsed.path
         if p == "/health":
-            check_crash_revert_flag()
             head = git_out(["rev-parse", "HEAD"])
             remote = git_out(["rev-parse", "origin/main"])
             unpushed = int(git_out(["rev-list", "--count", "origin/main..HEAD"], "0") or "0")
@@ -900,7 +927,7 @@ class Handler(BaseHTTPRequestHandler):
                 "unpushedCount": unpushed,
                 "lastGoodSha": lkg_sha,
                 "hasLastGoodApk": os.path.isfile(LKG_LOCAL),
-                "shizukuReady": shizuku_ready(),
+                "shizukuReady": shizuku_ready_cached(),
                 "uptimeSec": int(time.time() - START_TS),
                 "lastStatus": st,
             })
@@ -933,7 +960,6 @@ class Handler(BaseHTTPRequestHandler):
             files = [f for f in r.stdout.splitlines() if f.endswith(CODE_EXT)] if r.returncode == 0 else []
             self.send_json({"ok": True, "headSha": head, "files": files})
         elif p == "/status":
-            check_crash_revert_flag()
             self.send_json(get_status())
         elif p == "/push-status":
             with push_lock:
@@ -985,6 +1011,7 @@ class ReuseServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 git(["fetch", "-q", "origin", "main"], timeout=20)
+shizuku_ready()
 check_crash_revert_flag()
 if not os.path.isfile(LKG_LOCAL):
     h0 = git_out(["rev-parse", "HEAD"])

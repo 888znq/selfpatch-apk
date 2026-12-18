@@ -417,7 +417,15 @@ class AiPatchActivity : Activity() {
     private val fileTag = "=".repeat(4) + " FILE: "
     private val fileTail = " " + "=".repeat(4)
 
-    private val hosts = setOf("claude.ai", "chatgpt.com", "gemini.google.com")
+    private val hosts = setOf("claude.ai", "chatgpt.com", "chat.openai.com", "gemini.google.com", "aistudio.google.com")
+    private fun isAiHost(url: String?): Boolean {
+        val h = Uri.parse(url ?: "").host?.lowercase(Locale.US) ?: return false
+        return hosts.any { h == it || h.endsWith(".$it") }
+    }
+    private var startMsgCount = 0
+    private var awaitingStartReady = false
+    private var lastDiagKey = ""
+    private var lastIdleTicks = 0
     private val codeExt = listOf(".kt", ".kts", ".xml", ".js", ".html", ".css", ".json", ".yml", ".properties", ".sh")
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
@@ -482,60 +490,210 @@ class AiPatchActivity : Activity() {
 
     private val readJs = """
         (function(){
-          var L=[
-            '.font-claude-response',
-            '.font-claude-message',
-            '[data-test-render-count] .standard-markdown',
-            '[data-message-author-role="assistant"]',
-            'model-response',
-            'message-content',
-            '.model-response-text'
-          ];
-          var els=[];
-          for(var i=0;i<L.length;i++){
-            var q=document.querySelectorAll(L[i]);
-            if(q.length){els=q;break;}
+          try{
+            function isVis(el){
+              if(!el)return false;
+              var r=el.getBoundingClientRect();
+              if(r.width<=0||r.height<=0)return false;
+              var cs=window.getComputedStyle(el);
+              return cs.display!=='none'&&cs.visibility!=='hidden'&&cs.opacity!=='0';
+            }
+            function isUserNode(el){
+              return !!(el&&el.closest&&(
+                el.closest('[data-message-author-role="user"]')||
+                el.closest('user-query')||
+                el.closest('.font-user-message')||
+                el.closest('[data-testid="user-message"]')
+              ));
+            }
+            var stopSels=[
+              'button[aria-label="Stop response"]',
+              'button[aria-label="Stop Response"]',
+              'button[aria-label="Stop generating"]',
+              'button[aria-label="Stop streaming"]',
+              'button[aria-label*="Stop" i]',
+              'button[data-testid="stop-button"]',
+              'button.stop-button',
+              '[data-is-streaming="true"]'
+            ];
+            var busy=false;
+            for(var si=0;si<stopSels.length;si++){
+              var sb=document.querySelectorAll(stopSels[si]);
+              for(var sj=0;sj<sb.length;sj++){
+                if(isVis(sb[sj])){busy=true;break;}
+              }
+              if(busy)break;
+            }
+            var L=[
+              'model-response',
+              '.model-response-text',
+              '.font-claude-response',
+              '.font-claude-message',
+              '[data-is-streaming]',
+              '[data-message-author-role="assistant"]',
+              '[data-test-render-count] .standard-markdown',
+              'message-content',
+              '.response-container',
+              'article[data-testid^="conversation-turn-"]'
+            ];
+            var els=[];
+            var matchedSel='';
+            for(var i=0;i<L.length;i++){
+              var q=document.querySelectorAll(L[i]);
+              var filtered=[];
+              for(var k=0;k<q.length;k++){
+                if(!isUserNode(q[k])&&isVis(q[k]))filtered.push(q[k]);
+              }
+              if(filtered.length){els=filtered;matchedSel=L[i];break;}
+            }
+            var el=els.length?els[els.length-1]:null;
+            var codes=[];
+            var text='';
+            if(el){
+              var nodes=el.querySelectorAll('pre code');
+              if(!nodes.length)nodes=el.querySelectorAll('pre');
+              codes=[].map.call(nodes,function(n){return n.textContent||'';});
+              text=(el.innerText||el.textContent||'');
+            }
+            var allPre=document.querySelectorAll('pre code, pre');
+            var globalCodes=[];
+            for(var p=0;p<allPre.length;p++){
+              var pn=allPre[p];
+              if(isUserNode(pn))continue;
+              var pt=pn.textContent||'';
+              if(pt.indexOf('path:10-80')>=0||pt.indexOf('OLD_LINES_HERE')>=0||pt.indexOf('You are patching the Android repo')>=0)continue;
+              if(pt.indexOf('===PULL===')>=0||pt.indexOf('==== FILE:')>=0){
+                globalCodes.push(pt);
+              }
+            }
+            var bodyTail='';
+            if(!el&&globalCodes.length){
+              bodyTail=(document.body.innerText||'').slice(-8000);
+            }
+            return JSON.stringify({
+              text:text,
+              codes:codes,
+              globalCodes:globalCodes,
+              bodyTail:bodyTail,
+              busy:busy,
+              n:els.length,
+              len:text.length,
+              sel:matchedSel,
+              sendState:(window.__spSend&&window.__spSend.state)||''
+            });
+          }catch(e){
+            return JSON.stringify({err:String(e)});
           }
-          if(!els.length)return null;
-          var el=els[els.length-1];
-          var nodes=el.querySelectorAll('pre code');
-          if(!nodes.length)nodes=el.querySelectorAll('pre');
-          var codes=[].map.call(nodes,function(n){return n.textContent||'';});
-          var text=(el.innerText||el.textContent||'');
-          var stop=document.querySelector(
-            'button[aria-label="Stop response"],button[aria-label="Stop Response"],' +
-            'button[aria-label="Stop generating"],button[aria-label="Stop streaming"],' +
-            'button[data-testid="stop-button"],button.stop-button'
-          );
-          return JSON.stringify({text:text,codes:codes,busy:!!stop,n:els.length,len:text.length});
         })()
     """.trimIndent()
 
     private val sendJs = """
         function(t){
-          var el=document.querySelector('div.ProseMirror[contenteditable="true"],#prompt-textarea,rich-textarea div.ql-editor,[contenteditable="true"][role="textbox"]');
-          if(!el)return 'noinput';
-          el.focus();
-          document.execCommand('selectAll',false,null);
-          document.execCommand('insertText',false,t);
-          setTimeout(function(){
-            var b=document.querySelector('button[aria-label="Send message"],button[aria-label="Send Message"],button[data-testid="send-button"],button[aria-label="Send prompt"]');
-            if(b&&!b.disabled)b.click();
-          },900);
-          return 'ok';
+          try{
+            function isVis(el){
+              if(!el)return false;
+              var r=el.getBoundingClientRect();
+              if(r.width<=0||r.height<=0)return false;
+              var cs=window.getComputedStyle(el);
+              return cs.display!=='none'&&cs.visibility!=='hidden'&&cs.opacity!=='0';
+            }
+            var inSels=[
+              'div.ProseMirror[contenteditable="true"]',
+              'rich-textarea div.ql-editor',
+              'div.ql-editor[contenteditable="true"]',
+              '#prompt-textarea',
+              'textarea[data-id="root"]',
+              'textarea[placeholder]',
+              '[contenteditable="true"][role="textbox"]',
+              '[contenteditable="true"]'
+            ];
+            var el=null;
+            for(var i=0;i<inSels.length;i++){
+              var cand=document.querySelectorAll(inSels[i]);
+              for(var j=0;j<cand.length;j++){
+                if(isVis(cand[j])){el=cand[j];break;}
+              }
+              if(el)break;
+            }
+            if(!el){
+              window.__spSend={state:'noinput',ts:Date.now()};
+              return 'noinput';
+            }
+            el.focus();
+            var tag=(el.tagName||'').toUpperCase();
+            if(tag==='TEXTAREA'||tag==='INPUT'){
+              var proto=tag==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
+              var setter=Object.getOwnPropertyDescriptor(proto,'value');
+              if(setter&&setter.set){setter.set.call(el,t);}else{el.value=t;}
+              el.dispatchEvent(new Event('input',{bubbles:true}));
+              el.dispatchEvent(new Event('change',{bubbles:true}));
+            }else{
+              try{document.execCommand('selectAll',false,null);}catch(_e){}
+              var okIns=false;
+              try{okIns=document.execCommand('insertText',false,t);}catch(_e2){}
+              var curLen=((el.innerText||el.textContent||'').trim()).length;
+              if(!okIns||curLen<Math.min(12,t.trim().length)){
+                el.textContent=t;
+                try{
+                  el.dispatchEvent(new InputEvent('input',{bubbles:true,cancelable:true,inputType:'insertText',data:t}));
+                }catch(_e3){
+                  el.dispatchEvent(new Event('input',{bubbles:true}));
+                }
+              }
+            }
+            window.__spSend={state:'clicking',ts:Date.now()};
+            var btnSels=[
+              'button[aria-label="Send message"]',
+              'button[aria-label="Send Message"]',
+              'button[aria-label="Send prompt"]',
+              'button[aria-label="Send"]',
+              'button[aria-label*="Send" i]',
+              'button[aria-label*="Submit" i]',
+              'button[data-testid="send-button"]',
+              'button.send-button',
+              'button.submit',
+              'button[type="submit"]'
+            ];
+            var tries=0;
+            function tryClick(){
+              tries++;
+              for(var bi=0;bi<btnSels.length;bi++){
+                var bs=document.querySelectorAll(btnSels[bi]);
+                for(var bj=bs.length-1;bj>=0;bj--){
+                  var b=bs[bj];
+                  var dis=!!b.disabled||b.getAttribute('aria-disabled')==='true';
+                  if(!dis&&isVis(b)){
+                    b.click();
+                    window.__spSend={state:'sent',btn:(b.getAttribute('aria-label')||b.className||'btn'),ts:Date.now()};
+                    return;
+                  }
+                }
+              }
+              if(tries<14){
+                setTimeout(tryClick,220);
+              }else{
+                el.focus();
+                el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));
+                window.__spSend={state:'enter_fallback',ts:Date.now()};
+              }
+            }
+            setTimeout(tryClick,280);
+            return 'ok';
+          }catch(e){
+            window.__spSend={state:'err:'+String(e),ts:Date.now()};
+            return 'err:'+String(e);
+          }
         }
     """.trimIndent()
 
     private val poll = object : Runnable {
         override fun run() {
-            val host = Uri.parse(web.url ?: "").host ?: ""
-            if (auto && !busy && host in hosts) {
+            if (auto && !busy && isAiHost(web.url)) {
                 web.evaluateJavascript(readJs) { handleReply(it, false) }
             }
-            ui.postDelayed(this, 1800)
+            ui.postDelayed(this, 1500)
         }
     }
-
     private val clockTick = object : Runnable {
         override fun run() {
             if (isRunning && stageStartedMs > 0L) {
@@ -1243,7 +1401,25 @@ class AiPatchActivity : Activity() {
             copyText(text)
             web.evaluateJavascript("($sendJs)(${JSONObject.quote(text)})") { result ->
                 if (result == null || !result.contains("ok")) {
-                    Toast.makeText(this, "Chat box not found. Text copied — paste it.", Toast.LENGTH_LONG).show()
+                    appendLog("SEND", "Input missing ($result) - copied to clipboard")
+                    Toast.makeText(this, "Chat box not found. Text copied - paste it.", Toast.LENGTH_LONG).show()
+                } else {
+                    ui.postDelayed({
+                        if (isFinishing || isDestroyed) return@postDelayed
+                        web.evaluateJavascript("JSON.stringify(window.__spSend||{})") { stRaw ->
+                            val stDec = runCatching { JSONTokener(stRaw ?: "").nextValue() as? String }.getOrNull().orEmpty()
+                            val stObj = runCatching { JSONObject(stDec) }.getOrNull()
+                            val st = stObj?.optString("state", "").orEmpty()
+                            if (st == "sent") {
+                                appendLog("SEND", "Submitted via ${stObj?.optString("btn", "button")}")
+                            } else if (st == "enter_fallback") {
+                                appendLog("SEND", "Used Enter fallback (if not sent, tap Send manually)")
+                            } else if (st.isNotEmpty() && st != "clicking") {
+                                appendLog("SEND", "Send status: $st")
+                                Toast.makeText(this, "Auto-send issue ($st) - text copied, tap Send", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }, 2200L)
                 }
             }
         }
@@ -1253,6 +1429,9 @@ class AiPatchActivity : Activity() {
         if (busy) return
         busy = true
         autoRetryCount = 0
+        awaitingStartReady = true
+        startMsgCount = lastStreamCount.coerceAtLeast(0)
+        lastIdleTicks = 0
         setPipelineState("PULL", 14, "Loading local repo map...", running = true)
         Thread {
             try {
@@ -1289,8 +1468,9 @@ class AiPatchActivity : Activity() {
                         "Reply only: ready."
                     ).joinToString("\n\n")
                 )
-                setPipelineState("AI", 22, "Session map sent — waiting for AI...", running = true)
+                setPipelineState("AI", 22, "Session map sent - waiting for AI...", running = true)
             } catch (t: Throwable) {
+                awaitingStartReady = false
                 setPipelineState("PULL", 100, t.message ?: "Failed to load map", running = false, error = true)
             } finally {
                 busy = false
@@ -1299,8 +1479,7 @@ class AiPatchActivity : Activity() {
     }
 
     private fun manualScanNow() {
-        val host = Uri.parse(web.url ?: "").host ?: ""
-        if (host !in hosts) {
+        if (!isAiHost(web.url)) {
             Toast.makeText(this, "Open Claude, ChatGPT or Gemini first", Toast.LENGTH_SHORT).show()
             return
         }
@@ -1308,17 +1487,20 @@ class AiPatchActivity : Activity() {
         web.evaluateJavascript(readJs) { handleReply(it, true) }
     }
 
-    private fun extractPullBlock(codes: List<String>, fullText: String): String? {
+    private fun extractPullBlock(codes: List<String>, globalCodes: List<String>, fullText: String): String? {
         val inCode = codes.lastOrNull { it.contains(pullStart) && it.contains(pullEnd) && !it.contains("path:10-80") }
         if (inCode != null) return inCode
-        if (fullText.contains("You are patching the Android repo")) return null
-        val s = fullText.lastIndexOf(pullStart)
-        val e = if (s >= 0) fullText.indexOf(pullEnd, s + pullStart.length) else -1
-        if (s >= 0 && e > s) return fullText.substring(s, e + pullEnd.length)
+        if (!fullText.contains("You are patching the Android repo")) {
+            val s = fullText.lastIndexOf(pullStart)
+            val e = if (s >= 0) fullText.indexOf(pullEnd, s + pullStart.length) else -1
+            if (s >= 0 && e > s) return fullText.substring(s, e + pullEnd.length)
+        }
+        val inGlobal = globalCodes.lastOrNull { it.contains(pullStart) && it.contains(pullEnd) && !it.contains("path:10-80") }
+        if (inGlobal != null) return inGlobal
         return null
     }
 
-    private fun extractPatchBlock(codes: List<String>, fullText: String, requireEndMark: Boolean): String? {
+    private fun extractPatchBlock(codes: List<String>, globalCodes: List<String>, fullText: String, bodyTail: String, requireEndMark: Boolean): String? {
         val matchedCodes = codes.filter { it.contains(fileTag) && !it.contains("OLD_LINES_HERE") && !it.contains("<exact unique old lines>") }
         if (matchedCodes.isNotEmpty()) {
             val joined = matchedCodes.joinToString("\n$blockMark\n")
@@ -1326,12 +1508,20 @@ class AiPatchActivity : Activity() {
             if (hasEnd || !requireEndMark) return joined
             return null
         }
-        if (fullText.contains("You are patching the Android repo")) return null
-        val start = fullText.indexOf(fileTag)
-        if (start < 0 || !fullText.contains(splitMark)) return null
-        val end = fullText.indexOf(endMark, start)
-        if (end > start) return fullText.substring(start, end).trim()
-        if (!requireEndMark) return fullText.substring(start).trim()
+        if (!fullText.contains("You are patching the Android repo")) {
+            val start = fullText.indexOf(fileTag)
+            if (start >= 0 && fullText.contains(splitMark)) {
+                val end = fullText.indexOf(endMark, start)
+                if (end > start) return fullText.substring(start, end).trim()
+                if (!requireEndMark) return fullText.substring(start).trim()
+            }
+        }
+        val gMatched = globalCodes.filter { it.contains(fileTag) && !it.contains("OLD_LINES_HERE") && !it.contains("<exact unique old lines>") }
+        if (gMatched.isNotEmpty()) {
+            val lastG = gMatched.last()
+            val hasEnd = lastG.contains(endMark) || fullText.contains(endMark) || bodyTail.contains(endMark)
+            if (hasEnd || !requireEndMark) return lastG
+        }
         return null
     }
 
@@ -1342,12 +1532,22 @@ class AiPatchActivity : Activity() {
         }
         val decoded = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull() ?: return
         val reply = runCatching { JSONObject(decoded) }.getOrNull() ?: return
+        val jsErr = reply.optString("err", "")
+        if (jsErr.isNotEmpty()) {
+            val dKey = "err:$jsErr"
+            if (dKey != lastDiagKey) { lastDiagKey = dKey; appendLog("WATCH", "JS error: $jsErr") }
+            return
+        }
+
         val isBusyNow = reply.optBoolean("busy")
         val msgN = reply.optInt("n")
         val len = reply.optInt("len")
+        val sel = reply.optString("sel", "")
         val fullText = reply.optString("text").replace("\r\n", "\n")
+        val bodyTail = reply.optString("bodyTail", "").replace("\r\n", "\n")
 
         if (isBusyNow && !forceManual) {
+            lastIdleTicks = 0
             if (msgN != lastStreamCount || len != lastStreamLen) {
                 lastStreamCount = msgN
                 lastStreamLen = len
@@ -1357,35 +1557,63 @@ class AiPatchActivity : Activity() {
             setPipelineState("AI", pct, "AI generating (${len}c)...", running = true)
             return
         }
+
         if (msgN != lastStreamCount || len != lastStreamLen) {
             lastStreamCount = msgN
             lastStreamLen = len
             streamTicks = 0
+            lastIdleTicks = 0
+        } else {
+            lastIdleTicks++
         }
 
         val codesArr = reply.optJSONArray("codes") ?: JSONArray()
         val codes = (0 until codesArr.length()).map { codesArr.getString(it).replace("\r\n", "\n") }
-        val pullCode = extractPullBlock(codes, fullText)
-        val patchCode = if (pullCode == null) extractPatchBlock(codes, fullText, !forceManual) else null
+        val gArr = reply.optJSONArray("globalCodes") ?: JSONArray()
+        val globalCodes = (0 until gArr.length()).map { gArr.getString(it).replace("\r\n", "\n") }
+
+        val pullCode = extractPullBlock(codes, globalCodes, fullText)
+        val patchCode = if (pullCode == null) extractPatchBlock(codes, globalCodes, fullText, bodyTail, !forceManual) else null
         val payload = pullCode ?: patchCode
 
         if (payload == null) {
             if (forceManual) {
-                val hint = if (fullText.contains(fileTag)) "Found FILE header but missing ===SPLIT===" else "No pull or patch block in last reply"
+                val hint = if (fullText.contains(fileTag)) "Found FILE header but missing ===SPLIT===" else "No pull or patch block found (sel=$sel n=$msgN g=${globalCodes.size})"
                 setPipelineState("CHECK", 0, hint, running = false)
                 Toast.makeText(this, hint, Toast.LENGTH_SHORT).show()
-            } else if (currentStage == "AI" && isRunning) {
+                return
+            }
+            val trimmedLow = fullText.trim().lowercase(Locale.US)
+            val looksReady = trimmedLow == "ready." || trimmedLow == "ready" ||
+                (trimmedLow.length <= 40 && trimmedLow.contains("ready") && !trimmedLow.contains("patching"))
+            if (awaitingStartReady && (looksReady || (msgN > startMsgCount && len > 0 && lastIdleTicks >= 1))) {
+                awaitingStartReady = false
+                setPipelineState("AI", 0, "AI ready - type your prompt", running = false)
+                return
+            }
+            if (currentStage == "AI" && isRunning && !awaitingStartReady && len > 0 && lastIdleTicks >= 1) {
                 setPipelineState("AI", 0, "AI ready", running = false)
+                return
+            }
+            if (currentStage == "AI" && isRunning && msgN == 0 && lastIdleTicks == 4) {
+                val h = Uri.parse(web.url ?: "").host.orEmpty()
+                val sSt = reply.optString("sendState", "")
+                val dKey = "wait:$h:$sSt"
+                if (dKey != lastDiagKey) {
+                    lastDiagKey = dKey
+                    appendLog("WATCH", "Waiting on $h (n=0, send=$sSt). If prompt wasn't sent, tap Send.")
+                }
             }
             return
         }
 
+        awaitingStartReady = false
         val isPull = pullCode != null
         val sig = "$msgN:${payload.hashCode()}"
         if (!forceManual) {
             if (sig != lastSig) {
                 lastSig = sig
-                setPipelineState("CHECK", 56, if (isPull) "Pull detected — checking..." else "END_PATCH detected...", running = true)
+                setPipelineState("CHECK", 56, if (isPull) "Pull detected - verifying..." else "END_PATCH detected...", running = true)
                 return
             }
             val done = prefs.getStringSet("done", emptySet()).orEmpty()
@@ -1404,7 +1632,6 @@ class AiPatchActivity : Activity() {
             confirmPatchManual(payload, sig)
         }
     }
-
     private fun answerPullLocal(code: String) {
         if (busy) return
         busy = true
