@@ -67,9 +67,9 @@ class ArmedOrbView(context: Context) : View(context) {
 
     private val density = resources.displayMetrics.density
 
-    private val electricBlue = Color.parseColor("#FFD600")
-    private val electricCyan = Color.parseColor("#FFFF52")
-    private val electricCore = Color.parseColor("#FFFDE7")
+    private val electricBlue = Color.parseColor("#FF2E93")
+    private val electricCyan = Color.parseColor("#FF80C0")
+    private val electricCore = Color.parseColor("#FFE4F2")
 
     // Milky Way backdrop + live space paints (zero per-frame allocations)
     private var milkyWayBitmap: Bitmap? = null
@@ -112,7 +112,7 @@ class ArmedOrbView(context: Context) : View(context) {
     private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val brainFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#E6A800")
+        color = Color.parseColor("#C2185B")
     }
     private val glowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
