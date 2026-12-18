@@ -67,9 +67,9 @@ class ArmedOrbView(context: Context) : View(context) {
 
     private val density = resources.displayMetrics.density
 
-    private val electricBlue = Color.parseColor("#FF2E93")
-    private val electricCyan = Color.parseColor("#FF80C0")
-    private val electricCore = Color.parseColor("#FFE4F2")
+    private val electricBlue = Color.parseColor("#9D4EDD")
+    private val electricCyan = Color.parseColor("#D8B4FE")
+    private val electricCore = Color.parseColor("#F5EEFF")
 
     // Milky Way backdrop + live space paints (zero per-frame allocations)
     private var milkyWayBitmap: Bitmap? = null
@@ -88,6 +88,7 @@ class ArmedOrbView(context: Context) : View(context) {
         strokeCap = Paint.Cap.ROUND
     }
     private val cosmicWashPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val galaxyCorePaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     // Live parallax twinkling starfield arrays
     private val starX = FloatArray(LIVE_STAR_COUNT)
@@ -112,7 +113,7 @@ class ArmedOrbView(context: Context) : View(context) {
     private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val brainFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#C2185B")
+        color = Color.parseColor("#5B21B6")
     }
     private val glowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -260,25 +261,37 @@ class ArmedOrbView(context: Context) : View(context) {
         if (scale <= 0f || w <= 0 || h <= 0) return
 
         haloPaint.shader = RadialGradient(
-            cx, cy, scale * 1.6f,
+            cx, cy, scale * 1.72f,
             intArrayOf(
-                Color.argb(118, 255, 148, 48),
-                Color.argb(58, 255, 109, 0),
-                Color.argb(24, 128, 128, 134),
-                Color.argb(0, 18, 18, 20)
+                Color.argb(132, 188, 108, 255),
+                Color.argb(66, 126, 46, 232),
+                Color.argb(26, 68, 24, 148),
+                Color.argb(0, 8, 5, 20)
             ),
-            floatArrayOf(0f, 0.34f, 0.68f, 1f),
+            floatArrayOf(0f, 0.36f, 0.70f, 1f),
             Shader.TileMode.CLAMP
         )
 
         cosmicWashPaint.shader = RadialGradient(
-            cx, cy, max(w, h) * 0.55f,
+            cx, cy, max(w, h) * 0.58f,
             intArrayOf(
-                Color.argb(90, 255, 125, 24),
-                Color.argb(38, 142, 118, 98),
-                Color.argb(0, 16, 16, 18)
+                Color.argb(96, 174, 86, 255),
+                Color.argb(44, 92, 38, 184),
+                Color.argb(0, 8, 5, 18)
             ),
-            floatArrayOf(0f, 0.45f, 1f),
+            floatArrayOf(0f, 0.48f, 1f),
+            Shader.TileMode.CLAMP
+        )
+
+        galaxyCorePaint.shader = RadialGradient(
+            cx, cy, max(w, h) * 0.46f,
+            intArrayOf(
+                Color.argb(74, 162, 104, 255),
+                Color.argb(42, 88, 44, 178),
+                Color.argb(18, 36, 64, 152),
+                Color.argb(0, 4, 4, 14)
+            ),
+            floatArrayOf(0f, 0.34f, 0.68f, 1f),
             Shader.TileMode.CLAMP
         )
 
@@ -299,8 +312,8 @@ class ArmedOrbView(context: Context) : View(context) {
         milkyWayBitmap = null
 
         val aspect = h.toFloat() / w.toFloat().coerceAtLeast(1f)
-        val bw = (w * 0.78f * BACKDROP_OVERSCAN).toInt().coerceIn(320, 1080)
-        val bh = (bw * aspect).toInt().coerceIn(320, 2200)
+        val bw = (w * 0.80f * BACKDROP_OVERSCAN).toInt().coerceIn(360, 1080)
+        val bh = (bw * aspect).toInt().coerceIn(360, 2200)
         milkyWayW = bw
         milkyWayH = bh
 
@@ -312,7 +325,7 @@ class ArmedOrbView(context: Context) : View(context) {
         val minDim = min(wf, hf)
         val diag = hypot(wf, hf)
 
-        // Deterministic PRNG for a curated, consistent Milky Way structure
+        // Deterministic PRNG for a curated, photorealistic deep-space Milky Way
         var seed = 0x4D11C41B
         fun rnd(): Int {
             var x = seed
@@ -326,24 +339,24 @@ class ArmedOrbView(context: Context) : View(context) {
         fun rr(a: Float, b: Float): Float = a + rf() * (b - a)
         fun rGauss(): Float = (rf() + rf() + rf() - 1.5f) * 0.6667f
 
-        // 1. Deep cosmos void gradient
+        // 1. Deep cosmic void gradient (pitch midnight indigo -> abyssal violet)
         p.shader = LinearGradient(
             0f, 0f, wf, hf,
             intArrayOf(
-                Color.rgb(16, 16, 18),
-                Color.rgb(34, 34, 38),
-                Color.rgb(24, 24, 27),
-                Color.rgb(10, 10, 12)
+                Color.rgb(3, 4, 12),
+                Color.rgb(9, 7, 24),
+                Color.rgb(14, 8, 30),
+                Color.rgb(3, 3, 10)
             ),
-            floatArrayOf(0f, 0.38f, 0.68f, 1f),
+            floatArrayOf(0f, 0.36f, 0.68f, 1f),
             Shader.TileMode.CLAMP
         )
         c.drawRect(0f, 0f, wf, hf, p)
 
-        // Galactic plane diagonal sweeping from bottom-left to top-right
-        val ax0 = wf * 0.04f
+        // Galactic plane sweeping diagonally from bottom-left to top-right
+        val ax0 = wf * 0.03f
         val ay0 = hf * 0.94f
-        val ax1 = wf * 0.96f
+        val ax1 = wf * 0.97f
         val ay1 = hf * 0.06f
         val gdx = ax1 - ax0
         val gdy = ay1 - ay0
@@ -353,148 +366,225 @@ class ArmedOrbView(context: Context) : View(context) {
         val px = -uy
         val py = ux
         val midX = wf * 0.51f
-        val midY = hf * 0.52f
+        val midY = hf * 0.51f
 
         fun drawNebulaPuff(x: Float, y: Float, rad: Float, innerCol: Int, midCol: Int) {
             if (rad <= 1f) return
             p.shader = RadialGradient(
                 x, y, rad,
                 intArrayOf(innerCol, midCol, Color.argb(0, Color.red(midCol), Color.green(midCol), Color.blue(midCol))),
-                floatArrayOf(0f, 0.46f, 1f),
+                floatArrayOf(0f, 0.44f, 1f),
                 Shader.TileMode.CLAMP
             )
             c.drawCircle(x, y, rad, p)
         }
 
-        // 2. Wide outer indigo & cosmic violet Milky Way arm glow
-        for (i in 0 until 32) {
+        // 2. Wide outer cosmic indigo, deep sapphire & royal violet Milky Way halo
+        for (i in 0 until 36) {
             val t = rr(-0.62f, 0.62f)
-            val perp = rGauss() * minDim * 0.28f
+            val perp = rGauss() * minDim * 0.30f
             val x = midX + ux * t * diag + px * perp
             val y = midY + uy * t * diag + py * perp
-            val rad = minDim * rr(0.32f, 0.62f)
-            val coreProx = (1f - abs(t) * 1.25f).coerceIn(0.2f, 1f)
-            val a1 = (rr(26f, 52f) * coreProx).toInt().coerceIn(8, 70)
-            val a2 = (a1 * 0.45f).toInt()
+            val rad = minDim * rr(0.30f, 0.62f)
+            val coreProx = (1f - abs(t) * 1.18f).coerceIn(0.22f, 1f)
+            val a1 = (rr(30f, 58f) * coreProx).toInt().coerceIn(10, 78)
+            val a2 = (a1 * 0.44f).toInt()
             when (i % 3) {
-                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 98, 98, 104), Color.argb(a2, 58, 58, 62))
-                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 122, 110, 102), Color.argb(a2, 72, 66, 62))
-                else -> drawNebulaPuff(x, y, rad, Color.argb(a1, 80, 82, 88), Color.argb(a2, 44, 46, 50))
+                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 78, 36, 152), Color.argb(a2, 42, 20, 92))
+                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 34, 52, 128), Color.argb(a2, 18, 28, 78))
+                else -> drawNebulaPuff(x, y, rad, Color.argb(a1, 108, 42, 168), Color.argb(a2, 54, 22, 94))
             }
         }
 
-        // 3. Mid-band ionized teal, cyan, sapphire & rose nebulae
-        for (i in 0 until 26) {
-            val t = rr(-0.52f, 0.52f)
+        // 3. Tilted 4-arm spiral galaxy filaments swirling out of the galactic core
+        val armCount = 4
+        val twoPi = (2.0 * PI).toFloat()
+        for (arm in 0 until armCount) {
+            val baseAngle = arm * (twoPi / armCount)
+            for (step in 1..28) {
+                val u = step / 28f
+                val theta = baseAngle + u * 3.15f
+                val radial = minDim * (0.04f + 0.66f * u * u)
+                val lx = cos(theta) * radial
+                val ly = sin(theta) * radial * 0.42f
+                val jitter = rGauss() * minDim * 0.032f
+                val sx = midX + ux * lx + px * (ly + jitter)
+                val sy = midY + uy * lx + py * (ly + jitter)
+                val rad = minDim * (0.075f + 0.145f * (1f - u * 0.45f)) * rr(0.78f, 1.22f)
+                val fade = (1f - u * 0.72f).coerceIn(0.18f, 1f)
+                val a1 = (rr(26f, 54f) * fade).toInt().coerceIn(8, 76)
+                val a2 = (a1 * 0.40f).toInt()
+                when ((arm + step) % 4) {
+                    0 -> drawNebulaPuff(sx, sy, rad, Color.argb(a1, 148, 74, 242), Color.argb(a2, 74, 34, 146))
+                    1 -> drawNebulaPuff(sx, sy, rad, Color.argb(a1, 198, 66, 174), Color.argb(a2, 104, 30, 102))
+                    2 -> drawNebulaPuff(sx, sy, rad, Color.argb(a1, 64, 128, 232), Color.argb(a2, 28, 62, 138))
+                    else -> drawNebulaPuff(sx, sy, rad, Color.argb(a1, 176, 114, 255), Color.argb(a2, 86, 48, 162))
+                }
+            }
+        }
+
+        // 4. Mid-band ionized H-alpha magenta, cosmic orchid & sapphire-cyan nebulae
+        for (i in 0 until 28) {
+            val t = rr(-0.54f, 0.54f)
             val perp = rGauss() * minDim * 0.16f
             val x = midX + ux * t * diag + px * perp
             val y = midY + uy * t * diag + py * perp
-            val rad = minDim * rr(0.16f, 0.36f)
-            val coreProx = (1f - abs(t) * 1.35f).coerceIn(0.25f, 1f)
-            val a1 = (rr(28f, 58f) * coreProx).toInt().coerceIn(10, 82)
+            val rad = minDim * rr(0.14f, 0.34f)
+            val coreProx = (1f - abs(t) * 1.28f).coerceIn(0.24f, 1f)
+            val a1 = (rr(30f, 64f) * coreProx).toInt().coerceIn(10, 88)
             val a2 = (a1 * 0.42f).toInt()
             when (i % 4) {
-                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 218, 104, 24), Color.argb(a2, 128, 60, 16))
-                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 138, 138, 144), Color.argb(a2, 78, 78, 84))
-                2 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 188, 92, 28), Color.argb(a2, 104, 52, 20))
-                else -> drawNebulaPuff(x, y, rad, Color.argb(a1, 158, 134, 116), Color.argb(a2, 84, 72, 64))
+                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 192, 54, 168), Color.argb(a2, 104, 28, 96))
+                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 132, 62, 236), Color.argb(a2, 64, 28, 132))
+                2 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 46, 136, 226), Color.argb(a2, 22, 68, 132))
+                else -> drawNebulaPuff(x, y, rad, Color.argb(a1, 214, 96, 198), Color.argb(a2, 112, 44, 122))
             }
         }
 
-        // 4. Luminous Milky Way core bulge & star clouds (warm amber-orange & silver-grey)
+        // 5. Luminous galactic bulge & star clouds (warm starlight core -> ultraviolet aura)
         drawNebulaPuff(
-            midX - ux * diag * 0.04f,
-            midY - uy * diag * 0.04f,
-            minDim * 0.50f,
-            Color.argb(88, 228, 132, 58),
-            Color.argb(42, 102, 102, 108)
+            midX - ux * diag * 0.03f,
+            midY - uy * diag * 0.03f,
+            minDim * 0.54f,
+            Color.argb(96, 174, 98, 255),
+            Color.argb(46, 78, 36, 164)
         )
         drawNebulaPuff(
-            midX + ux * diag * 0.03f,
-            midY + uy * diag * 0.03f,
+            midX + ux * diag * 0.02f,
+            midY + uy * diag * 0.02f,
             minDim * 0.30f,
-            Color.argb(92, 255, 198, 138),
-            Color.argb(38, 168, 112, 72)
+            Color.argb(110, 255, 226, 206),
+            Color.argb(48, 192, 122, 248)
         )
-        for (i in 0 until 20) {
-            val t = rr(-0.44f, 0.44f)
-            val sideOff = (if (i % 2 == 0) 1f else -1f) * rr(0.03f, 0.11f) * minDim
+        drawNebulaPuff(
+            midX + ux * diag * 0.01f,
+            midY + uy * diag * 0.01f,
+            minDim * 0.14f,
+            Color.argb(122, 255, 246, 238),
+            Color.argb(52, 228, 182, 255)
+        )
+        for (i in 0 until 22) {
+            val t = rr(-0.46f, 0.46f)
+            val sideOff = (if (i % 2 == 0) 1f else -1f) * rr(0.025f, 0.11f) * minDim
             val x = midX + ux * t * diag + px * sideOff
             val y = midY + uy * t * diag + py * sideOff
-            val rad = minDim * rr(0.09f, 0.22f)
-            val coreProx = (1f - abs(t) * 1.5f).coerceIn(0.25f, 1f)
-            val a1 = (rr(34f, 70f) * coreProx).toInt().coerceIn(12, 85)
-            val a2 = (a1 * 0.35f).toInt()
+            val rad = minDim * rr(0.08f, 0.21f)
+            val coreProx = (1f - abs(t) * 1.45f).coerceIn(0.24f, 1f)
+            val a1 = (rr(36f, 74f) * coreProx).toInt().coerceIn(12, 92)
+            val a2 = (a1 * 0.36f).toInt()
             if (i % 3 == 0) {
-                drawNebulaPuff(x, y, rad, Color.argb(a1, 255, 186, 114), Color.argb(a2, 164, 98, 48))
+                drawNebulaPuff(x, y, rad, Color.argb(a1, 255, 222, 188), Color.argb(a2, 168, 108, 214))
             } else {
-                drawNebulaPuff(x, y, rad, Color.argb(a1, 186, 186, 192), Color.argb(a2, 104, 104, 110))
+                drawNebulaPuff(x, y, rad, Color.argb(a1, 198, 152, 255), Color.argb(a2, 96, 58, 178))
             }
         }
 
-        // 5. The Great Rift: dark cosmic dust lanes carving realistic depth down the galactic spine
-        for (i in 0 until 28) {
-            val t = -0.50f + (i / 27f) * 1.0f + rr(-0.025f, 0.025f)
-            val waveOff = sin(t * 9.5f) * minDim * 0.038f + rr(-0.025f, 0.025f) * minDim
+        // 6. The Great Rift: volumetric dark molecular dust lanes carving realistic depth
+        for (i in 0 until 36) {
+            val t = -0.52f + (i / 35f) * 1.04f + rr(-0.024f, 0.024f)
+            val waveOff = sin(t * 10.2f) * minDim * 0.042f + rr(-0.026f, 0.026f) * minDim
             val x = midX + ux * t * diag + px * waveOff
             val y = midY + uy * t * diag + py * waveOff
-            val rad = minDim * rr(0.065f, 0.145f)
-            val a1 = rr(125f, 188f).toInt()
-            val a2 = (a1 * 0.48f).toInt()
-            drawNebulaPuff(x, y, rad, Color.argb(a1, 6, 6, 7), Color.argb(a2, 10, 10, 12))
+            val rad = minDim * rr(0.055f, 0.140f)
+            val a1 = rr(138f, 206f).toInt()
+            val a2 = (a1 * 0.46f).toInt()
+            drawNebulaPuff(x, y, rad, Color.argb(a1, 4, 3, 10), Color.argb(a2, 9, 6, 20))
         }
 
-        // 6. Dense background star dust (560 stars concentrated in the Milky Way river)
+        // 7. Distant deep-field background galaxies far off-axis for Hubble-like scale
+        val deepGalaxies = arrayOf(
+            floatArrayOf(0.18f, 0.22f, 0.065f, -24f),
+            floatArrayOf(0.84f, 0.78f, 0.055f, 32f),
+            floatArrayOf(0.16f, 0.62f, 0.042f, -48f),
+            floatArrayOf(0.82f, 0.34f, 0.048f, 18f)
+        )
+        for (g in deepGalaxies) {
+            val gx = wf * g[0]
+            val gy = hf * g[1]
+            val gr = minDim * g[2]
+            c.save()
+            c.translate(gx, gy)
+            c.rotate(g[3])
+            c.scale(1f, 0.36f)
+            drawNebulaPuff(0f, 0f, gr, Color.argb(115, 224, 198, 255), Color.argb(48, 128, 86, 214))
+            drawNebulaPuff(0f, 0f, gr * 0.36f, Color.argb(190, 255, 248, 255), Color.argb(65, 210, 174, 255))
+            c.restore()
+        }
+
+        // 8. Dense astronomical starfield (1,450 stars across spiral arms, galactic river & void)
         p.shader = null
         val starPalette = intArrayOf(
             Color.rgb(255, 255, 255),
-            Color.rgb(212, 212, 218),
-            Color.rgb(168, 168, 174),
-            Color.rgb(255, 224, 186),
-            Color.rgb(255, 178, 102),
-            Color.rgb(196, 192, 188)
+            Color.rgb(186, 216, 255),
+            Color.rgb(232, 214, 255),
+            Color.rgb(255, 238, 204),
+            Color.rgb(194, 238, 255),
+            Color.rgb(255, 202, 152),
+            Color.rgb(212, 182, 255)
         )
-        for (i in 0 until 560) {
-            val inBand = i < 420
+        val scaleF = (bw / 720f).coerceIn(0.75f, 1.45f)
+        for (i in 0 until 1450) {
             val sx: Float
             val sy: Float
-            if (inBand) {
-                val t = rr(-0.62f, 0.62f)
-                val perp = rGauss() * minDim * rr(0.11f, 0.34f)
-                sx = midX + ux * t * diag + px * perp
-                sy = midY + uy * t * diag + py * perp
-            } else {
-                sx = rf() * wf
-                sy = rf() * hf
+            when {
+                i < 860 -> {
+                    val t = rr(-0.64f, 0.64f)
+                    val perp = rGauss() * minDim * rr(0.08f, 0.34f)
+                    sx = midX + ux * t * diag + px * perp
+                    sy = midY + uy * t * diag + py * perp
+                }
+                i < 1160 -> {
+                    val arm = i % armCount
+                    val u = rf()
+                    val theta = arm * (twoPi / armCount) + u * 3.15f + rGauss() * 0.32f
+                    val radial = minDim * (0.03f + 0.68f * u * u)
+                    val lx = cos(theta) * radial
+                    val ly = sin(theta) * radial * 0.42f + rGauss() * minDim * 0.045f
+                    sx = midX + ux * lx + px * ly
+                    sy = midY + uy * lx + py * ly
+                }
+                else -> {
+                    sx = rf() * wf
+                    sy = rf() * hf
+                }
             }
             if (sx < 0f || sx > wf || sy < 0f || sy > hf) continue
             val col = starPalette[i % starPalette.size]
             val bright = rf()
             val radius = when {
-                bright > 0.96f -> rr(1.3f, 2.2f)
-                bright > 0.78f -> rr(0.8f, 1.35f)
-                else -> rr(0.45f, 0.85f)
-            } * (bw / 720f).coerceIn(0.75f, 1.4f)
+                bright > 0.985f -> rr(1.45f, 2.35f)
+                bright > 0.88f -> rr(0.85f, 1.40f)
+                else -> rr(0.38f, 0.82f)
+            } * scaleF
 
             val alpha = when {
-                bright > 0.94f -> rr(195f, 250f)
-                bright > 0.65f -> rr(110f, 185f)
-                else -> rr(55f, 115f)
+                bright > 0.96f -> rr(205f, 255f)
+                bright > 0.72f -> rr(115f, 195f)
+                else -> rr(45f, 115f)
             }.toInt()
 
-            if (bright > 0.92f) {
-                p.color = Color.argb((alpha * 0.28f).toInt(), Color.red(col), Color.green(col), Color.blue(col))
-                c.drawCircle(sx, sy, radius * 3.1f, p)
+            if (bright > 0.93f) {
+                p.color = Color.argb((alpha * 0.30f).toInt(), Color.red(col), Color.green(col), Color.blue(col))
+                c.drawCircle(sx, sy, radius * 3.3f, p)
+            }
+            if (bright > 0.988f) {
+                val sp = radius * 5.2f
+                p.style = Paint.Style.STROKE
+                p.strokeWidth = max(0.75f, radius * 0.42f)
+                p.color = Color.argb((alpha * 0.55f).toInt(), Color.red(col), Color.green(col), Color.blue(col))
+                c.drawLine(sx - sp, sy, sx + sp, sy, p)
+                c.drawLine(sx, sy - sp, sx, sy + sp, p)
+                p.style = Paint.Style.FILL
             }
             p.color = Color.argb(alpha, Color.red(col), Color.green(col), Color.blue(col))
             c.drawCircle(sx, sy, radius, p)
         }
 
-        // 7. Subtle cosmic vignette to frame the Milky Way depth
+        // 9. Subtle deep-space vignette to frame galactic depth
         p.shader = RadialGradient(
             wf * 0.5f, hf * 0.5f, diag * 0.62f,
-            intArrayOf(Color.argb(0, 0, 0, 0), Color.argb(40, 5, 5, 6), Color.argb(135, 3, 3, 4)),
-            floatArrayOf(0.45f, 0.80f, 1f),
+            intArrayOf(Color.argb(0, 0, 0, 0), Color.argb(38, 4, 3, 12), Color.argb(148, 2, 2, 7)),
+            floatArrayOf(0.46f, 0.80f, 1f),
             Shader.TileMode.CLAMP
         )
         c.drawRect(0f, 0f, wf, hf, p)
@@ -507,36 +597,36 @@ class ArmedOrbView(context: Context) : View(context) {
         val hf = h.toFloat()
         val palette = intArrayOf(
             Color.rgb(255, 255, 255),
-            Color.rgb(214, 214, 220),
-            Color.rgb(172, 172, 178),
-            Color.rgb(255, 226, 188),
-            Color.rgb(255, 168, 84),
-            Color.rgb(200, 196, 192)
+            Color.rgb(186, 218, 255),
+            Color.rgb(230, 210, 255),
+            Color.rgb(255, 238, 206),
+            Color.rgb(196, 240, 255),
+            Color.rgb(214, 178, 255)
         )
         for (i in 0 until LIVE_STAR_COUNT) {
             starX[i] = nextFloat() * wf
             starY[i] = nextFloat() * hf
-            val depth = nextRange(0.22f, 1.0f)
+            val depth = nextRange(0.18f, 1.0f)
             starDepth[i] = depth
-            starR[i] = (0.65f + depth * depth * 1.45f) * density
+            starR[i] = (0.55f + depth * depth * 1.55f) * density
             starColor[i] = palette[i % palette.size]
             starPhase[i] = nextRange(0f, (2.0 * PI).toFloat())
-            starSpeed[i] = nextRange(1.1f, 3.6f)
-            starHasFlare[i] = depth > 0.84f && (i % 3 == 0)
+            starSpeed[i] = nextRange(0.95f, 3.8f)
+            starHasFlare[i] = depth > 0.80f && (i % 3 == 0)
         }
 
         val dustPalette = intArrayOf(
-            Color.rgb(255, 146, 52),
-            Color.rgb(168, 168, 174),
-            Color.rgb(255, 212, 164),
-            Color.rgb(206, 206, 212)
+            Color.rgb(176, 98, 255),
+            Color.rgb(220, 186, 255),
+            Color.rgb(104, 172, 255),
+            Color.rgb(234, 126, 248)
         )
         for (i in 0 until DUST_COUNT) {
             dustX[i] = nextFloat() * wf
             dustY[i] = nextFloat() * hf
-            val depth = if (i < FOREGROUND_DUST_START) nextRange(0.25f, 0.65f) else nextRange(0.75f, 1.25f)
+            val depth = if (i < FOREGROUND_DUST_START) nextRange(0.22f, 0.65f) else nextRange(0.75f, 1.32f)
             dustDepth[i] = depth
-            dustR[i] = nextRange(1.0f, 2.6f) * depth * density
+            dustR[i] = nextRange(0.95f, 2.55f) * depth * density
             dustPhase[i] = nextRange(0f, (2.0 * PI).toFloat())
             dustColor[i] = dustPalette[i % dustPalette.size]
         }
@@ -670,23 +760,37 @@ class ArmedOrbView(context: Context) : View(context) {
         val wf = viewW.toFloat()
         val hf = viewH.toFloat()
 
-        // 1. Pre-rendered Milky Way galactic river with smooth cosmic drift & parallax
+        // 1. Pre-rendered deep-space Milky Way & spiral arms with living rotation + parallax
         val bmp = milkyWayBitmap
         if (bmp != null && !bmp.isRecycled) {
             val extraW = wf * (BACKDROP_OVERSCAN - 1f) * 0.5f
             val extraH = hf * (BACKDROP_OVERSCAN - 1f) * 0.5f
-            val driftX = (sin(animTimeSec * 0.11f) * extraW * 0.35f + parallaxX * 0.45f)
-                .coerceIn(-extraW * 0.92f, extraW * 0.92f)
-            val driftY = (cos(animTimeSec * 0.09f) * extraH * 0.35f + parallaxY * 0.45f)
-                .coerceIn(-extraH * 0.92f, extraH * 0.92f)
+            val driftX = (sin(animTimeSec * 0.09f) * extraW * 0.30f + parallaxX * 0.52f)
+                .coerceIn(-extraW * 0.65f, extraW * 0.65f)
+            val driftY = (cos(animTimeSec * 0.07f) * extraH * 0.30f + parallaxY * 0.52f)
+                .coerceIn(-extraH * 0.65f, extraH * 0.65f)
+            val skyRot = sin(animTimeSec * 0.055f) * 1.4f
             bgDestRect.set(-extraW + driftX, -extraH + driftY, wf + extraW + driftX, hf + extraH + driftY)
+            canvas.save()
+            canvas.rotate(skyRot, cx, cy)
             canvas.drawBitmap(bmp, null, bgDestRect, bgBitmapPaint)
+            canvas.restore()
         } else {
-            canvas.drawColor(Color.rgb(12, 12, 14))
+            canvas.drawColor(Color.rgb(4, 4, 14))
         }
 
+        // Subtle breathing galactic core aura behind the floating orb
+        val corePulse = 0.5f + 0.5f * sin(animTimeSec * 0.42f)
+        galaxyCorePaint.alpha = (155f + 75f * corePulse + 35f * energy).toInt().coerceIn(0, 255)
+        canvas.save()
+        canvas.translate(parallaxX * 0.55f, parallaxY * 0.55f)
+        val coreScale = 0.96f + 0.08f * corePulse
+        canvas.scale(coreScale, coreScale, cx, cy)
+        canvas.drawCircle(cx, cy, max(wf, hf) * 0.46f, galaxyCorePaint)
+        canvas.restore()
+
         // Subtle electric cosmic illumination wash when lightning or burst fires
-        val washAlpha = ((energy - 0.35f).coerceAtLeast(0f) * 58f + burst * 75f).toInt().coerceIn(0, 120)
+        val washAlpha = ((energy - 0.35f).coerceAtLeast(0f) * 62f + burst * 80f).toInt().coerceIn(0, 128)
         if (washAlpha > 2) {
             cosmicWashPaint.alpha = washAlpha
             canvas.save()
@@ -695,32 +799,36 @@ class ArmedOrbView(context: Context) : View(context) {
             canvas.restore()
         }
 
-        // 2. Twinkling multi-depth parallax stars
+        // 2. Twinkling multi-depth parallax stars with telescope diffraction spikes
         for (i in 0 until LIVE_STAR_COUNT) {
             val d = starDepth[i]
-            val sx = starX[i] + parallaxX * (0.25f + d * 0.85f)
-            val sy = starY[i] + parallaxY * (0.25f + d * 0.85f)
-            val tw = 0.45f + 0.55f * sin(animTimeSec * starSpeed[i] + starPhase[i])
+            val sx = starX[i] + parallaxX * (0.22f + d * 1.05f)
+            val sy = starY[i] + parallaxY * (0.22f + d * 1.05f)
+            val tw = 0.42f + 0.58f * sin(animTimeSec * starSpeed[i] + starPhase[i])
             val col = starColor[i]
-            val a = ((70f + 185f * tw) * (0.55f + 0.45f * d)).toInt().coerceIn(20, 255)
-            val r = starR[i] * (0.82f + 0.32f * tw)
+            val a = ((65f + 190f * tw) * (0.50f + 0.50f * d)).toInt().coerceIn(18, 255)
+            val r = starR[i] * (0.80f + 0.36f * tw)
 
-            if (starHasFlare[i] && tw > 0.55f) {
-                val flareLen = r * (3.6f + 2.8f * tw)
-                starFlarePaint.color = Color.argb((a * 0.48f).toInt(), Color.red(col), Color.green(col), Color.blue(col))
-                starFlarePaint.strokeWidth = max(0.8f, r * 0.42f)
+            if (starHasFlare[i] && tw > 0.52f) {
+                val flareLen = r * (3.8f + 3.2f * tw)
+                starFlarePaint.color = Color.argb((a * 0.52f).toInt(), Color.red(col), Color.green(col), Color.blue(col))
+                starFlarePaint.strokeWidth = max(0.75f, r * 0.40f)
                 canvas.drawLine(sx - flareLen, sy, sx + flareLen, sy, starFlarePaint)
                 canvas.drawLine(sx, sy - flareLen, sx, sy + flareLen, starFlarePaint)
+                val diagLen = flareLen * 0.42f
+                starFlarePaint.color = Color.argb((a * 0.28f).toInt(), Color.red(col), Color.green(col), Color.blue(col))
+                canvas.drawLine(sx - diagLen, sy - diagLen, sx + diagLen, sy + diagLen, starFlarePaint)
+                canvas.drawLine(sx - diagLen, sy + diagLen, sx + diagLen, sy - diagLen, starFlarePaint)
             }
 
-            spaceStarPaint.color = Color.argb((a * 0.26f).toInt(), Color.red(col), Color.green(col), Color.blue(col))
-            canvas.drawCircle(sx, sy, r * 2.3f, spaceStarPaint)
+            spaceStarPaint.color = Color.argb((a * 0.28f).toInt(), Color.red(col), Color.green(col), Color.blue(col))
+            canvas.drawCircle(sx, sy, r * 2.5f, spaceStarPaint)
 
             spaceStarPaint.color = Color.argb(a, Color.red(col), Color.green(col), Color.blue(col))
             canvas.drawCircle(sx, sy, r, spaceStarPaint)
         }
 
-        // 3. Shooting stars
+        // 3. Shooting stars with luminous ultraviolet-white ion trails
         for (i in 0 until METEOR_COUNT) {
             val m = meteors[i]
             if (!m.active) continue
@@ -734,15 +842,17 @@ class ArmedOrbView(context: Context) : View(context) {
             val ny = m.vy / spd
             val tail = m.length * (0.45f + 0.55f * env)
 
-            // Outer soft orange trail
-            meteorPaint.strokeWidth = 2.4f * density
-            meteorPaint.color = Color.argb((env * 75f).toInt().coerceIn(0, 255), 255, 148, 56)
+            // Outer violet-lavender ion glow trail
+            meteorPaint.strokeWidth = 2.8f * density
+            meteorPaint.color = Color.argb((env * 88f).toInt().coerceIn(0, 255), 184, 118, 255)
             canvas.drawLine(hx, hy, hx - nx * tail, hy - ny * tail, meteorPaint)
 
-            // Bright inner trail + white-hot head
+            // Bright inner core trail + white-hot head
             meteorPaint.strokeWidth = 1.15f * density
-            meteorPaint.color = Color.argb((env * 235f).toInt().coerceIn(0, 255), 255, 244, 232)
-            canvas.drawLine(hx, hy, hx - nx * tail * 0.52f, hy - ny * tail * 0.52f, meteorPaint)
+            meteorPaint.color = Color.argb((env * 245f).toInt().coerceIn(0, 255), 248, 240, 255)
+            canvas.drawLine(hx, hy, hx - nx * tail * 0.55f, hy - ny * tail * 0.55f, meteorPaint)
+            spaceStarPaint.color = Color.argb((env * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+            canvas.drawCircle(hx, hy, 1.8f * density, spaceStarPaint)
         }
 
         // 4. Mid-depth cosmic dust motes drifting behind the LLF-HS
@@ -1293,7 +1403,7 @@ class ArmedOrbView(context: Context) : View(context) {
     }
 
     private fun updatePanTarget(sx: Float, sy: Float) {
-        val maxPan = min(viewW, viewH) * 0.065f
+        val maxPan = min(viewW, viewH) * 0.095f
         if (viewW > 0 && viewH > 0) {
             targetPanX = ((sx - cx) / (viewW * 0.5f)).coerceIn(-1f, 1f) * -maxPan
             targetPanY = ((sy - cy) / (viewH * 0.5f)).coerceIn(-1f, 1f) * -maxPan
@@ -1384,11 +1494,11 @@ class ArmedOrbView(context: Context) : View(context) {
         const val SPRING_K_FLEX = 640f
         const val SPRING_DAMP = 14f
 
-        const val BACKDROP_OVERSCAN = 1.18f
-        const val LIVE_STAR_COUNT = 110
-        const val DUST_COUNT = 28
-        const val FOREGROUND_DUST_START = 16
-        const val METEOR_COUNT = 2
+        const val BACKDROP_OVERSCAN = 1.28f
+        const val LIVE_STAR_COUNT = 200
+        const val DUST_COUNT = 44
+        const val FOREGROUND_DUST_START = 24
+        const val METEOR_COUNT = 3
 
         // Normalized positive-side (x, y) joint coordinates for 4 articulated Condylostylus legs (mirrored left/right).
         val LEG_TEMPLATES = arrayOf(
