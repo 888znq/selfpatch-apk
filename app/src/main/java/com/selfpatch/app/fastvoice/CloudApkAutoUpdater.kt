@@ -37,7 +37,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.selfpatch.app.BuildConfig
-import com.selfpatch.app.MyAccessibilityService
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -246,8 +245,7 @@ object CloudApkAutoUpdater {
             runCatching { apkFile.delete() }
 
             emitStatus("LIVE", 99, "Installing v$remoteVerCode via Shizuku...")
-            val rearmA11y = (repo == "selfpatch-apk") || MyAccessibilityService.isRunning
-            launchDetachedInstall(ctx.packageName, repo, tmpApk, rearmA11y)
+            launchDetachedInstall(ctx.packageName, repo, tmpApk)
         } finally {
             installing.set(false)
         }
@@ -341,28 +339,13 @@ object CloudApkAutoUpdater {
         p.waitFor() == 0
     }.getOrDefault(false)
 
-    private fun launchDetachedInstall(pkg: String, repo: String, tmpApk: String, rearmA11y: Boolean): Boolean {
+    private fun launchDetachedInstall(pkg: String, repo: String, tmpApk: String): Boolean {
         val scriptPath = "/data/local/tmp/$repo-cloud-install.sh"
-        val a11ySvc = "$pkg/com.selfpatch.app.MyAccessibilityService"
         val script = buildString {
             appendLine("#!/system/bin/sh")
             appendLine("sleep 1")
             appendLine("if pm install -r -g '$tmpApk' || pm install -r -d -g '$tmpApk'; then")
             appendLine("  rm -f '$tmpApk'")
-            if (rearmA11y) {
-                appendLine("  cur=\$(settings get secure enabled_accessibility_services 2>/dev/null)")
-                appendLine("  case \":\$cur:\" in")
-                appendLine("    *\":$a11ySvc:\"*) ;;")
-                appendLine("    *)")
-                appendLine("      if [ -z \"\$cur\" ] || [ \"\$cur\" = \"null\" ]; then")
-                appendLine("        settings put secure enabled_accessibility_services \"$a11ySvc\"")
-                appendLine("      else")
-                appendLine("        settings put secure enabled_accessibility_services \"\$cur:$a11ySvc\"")
-                appendLine("      fi")
-                appendLine("      settings put secure accessibility_enabled 1")
-                appendLine("    ;;")
-                appendLine("  esac")
-            }
             appendLine("  am start -n '$pkg/com.selfpatch.app.MainActivity'")
             appendLine("else")
             appendLine("  rm -f '$tmpApk'")

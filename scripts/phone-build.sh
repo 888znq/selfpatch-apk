@@ -67,31 +67,6 @@ PROPS
   echo "sdk.dir=$SDK" > "$SRC/local.properties"
 }
 
-prepare_assets() {
-  cd "$SRC"
-  "$PY_BIN" - > "$TMPDIR/kws.sh" <<'PY'
-import os, sys, yaml
-wf = yaml.safe_load(open('.github/workflows/build-apk.yml', encoding='utf-8'))
-for step in wf['jobs']['build']['steps']:
-    if step.get('name', '').startswith('Prepare Tier 0'):
-        lines = [l for l in step['run'].splitlines() if 'pip install' not in l]
-        print('\n'.join(lines).replace('/tmp/', os.environ['TMPDIR'] + '/'))
-        break
-else:
-    sys.exit('Voice engine step not found in build-apk.yml')
-PY
-  local hash
-  hash=$(sha256sum "$TMPDIR/kws.sh" | cut -d' ' -f1)
-  if [ "$(cat "$HOME/.kws_hash" 2>/dev/null || true)" != "$hash" ] ||
-     [ ! -f app/src/main/assets/tier0_kws/encoder.onnx ] ||
-     [ ! -f app/libs/sherpa-onnx-2.0.3.aar ]; then
-    rm -rf "$TMPDIR/t0kws"
-    bash "$TMPDIR/kws.sh"
-    rm -rf "$TMPDIR/t0kws"
-    echo "$hash" > "$HOME/.kws_hash"
-  fi
-}
-
 install_apk_cli() {
   local apk=$1 remote=/data/local/tmp/selfpatch-phone.apk out
   wait_shizuku
@@ -99,21 +74,7 @@ install_apk_cli() {
   out=$(rish -c "pm install -r -g $remote || pm install -r -d -g $remote" </dev/null 2>&1 || true)
   echo "$out"
   [[ $out == *Success* ]] || return 1
-  local rearm
-  rearm=$(cat <<'SH'
-S=com.selfpatch.app/com.selfpatch.app.MyAccessibilityService
-cur=$(settings get secure enabled_accessibility_services)
-case ":$cur:" in
-  *":$S:"*) ;;
-  *) if [ -z "$cur" ] || [ "$cur" = null ]; then new=$S; else new="$cur:$S"; fi
-     settings put secure enabled_accessibility_services "$new"
-     settings put secure accessibility_enabled 1 ;;
-esac
-rm -f /data/local/tmp/selfpatch-phone.apk
-am start -n com.selfpatch.app/com.selfpatch.app.MainActivity
-SH
-)
-  rish -c "$rearm" </dev/null
+  rish -c "rm -f $remote; am start -n com.selfpatch.app/com.selfpatch.app.MainActivity" </dev/null
 }
 
 once() {
@@ -121,7 +82,6 @@ once() {
   local sha start=$SECONDS
   sha=$(git rev-parse HEAD)
   echo "Building ${sha:0:7}..."
-  prepare_assets
   "$GRADLE" assembleRelease \
     -x lintVitalAnalyzeRelease \
     -x lintVitalReportRelease \
@@ -413,7 +373,7 @@ def check_crash_revert_flag():
         rish(f"rm -f {REVERT_FLAG}", timeout=4)
         _, raw_st, _ = rish(f"cat {STATUS_FILE} 2>/dev/null", timeout=4)
         git(["reset", "-q", "--hard", "origin/main"])
-        git(["clean", "-q", "-fd", "-e", "local.properties", "-e", "app/libs/sherpa-onnx-2.0.3.aar", "-e", "app/src/main/assets/tier0_kws"])
+        git(["clean", "-q", "-fd", "-e", "local.properties"])
         clear_hot_overrides(git_out(["rev-parse", "HEAD"]))
         try:
             obj = json.loads(raw_st.strip())
@@ -446,17 +406,7 @@ def install_apk_and_launch(apk_path, sha, is_revert=False):
         rish(f"rm -f {remote}", timeout=5)
         return False, f"pm install failed: {combined}"
 
-    rearm = (
-        "S=com.selfpatch.app/com.selfpatch.app.MyAccessibilityService; "
-        "cur=$(settings get secure enabled_accessibility_services 2>/dev/null); "
-        "case \":$cur:\" in *\":$S:\"*) ;; *) "
-        "if [ -z \"$cur\" ] || [ \"$cur\" = null ]; then new=$S; else new=\"$cur:$S\"; fi; "
-        "settings put secure enabled_accessibility_services \"$new\"; "
-        "settings put secure accessibility_enabled 1 ;; esac; "
-        f"rm -f {remote}; "
-        "am start -n com.selfpatch.app/com.selfpatch.app.MainActivity >/dev/null 2>&1"
-    )
-    rish(rearm, timeout=15)
+    rish(f"rm -f {remote}; am start -n com.selfpatch.app/com.selfpatch.app.MainActivity >/dev/null 2>&1", timeout=15)
 
     lkg_sha = read_text(LKG_SHA_FILE)
     if not is_revert and lkg_sha and sha and sha != lkg_sha:
@@ -467,16 +417,6 @@ if ! pidof com.selfpatch.app >/dev/null 2>&1; then
   if ! pidof com.selfpatch.app >/dev/null 2>&1; then
     if [ -f {LKG_REMOTE} ]; then
       pm install -r -d -g {LKG_REMOTE} >/dev/null 2>&1 || true
-      S=com.selfpatch.app/com.selfpatch.app.MyAccessibilityService
-      cur=$(settings get secure enabled_accessibility_services 2>/dev/null)
-      case ":$cur:" in
-        *":$S:"*) ;;
-        *)
-          if [ -z "$cur" ] || [ "$cur" = null ]; then new=$S; else new="$cur:$S"; fi
-          settings put secure enabled_accessibility_services "$new"
-          settings put secure accessibility_enabled 1
-          ;;
-      esac
       TS=$(date +%s 2>/dev/null || echo 0)
       printf '{{"sha":"{lkg_sha}","state":"reverted","pct":100,"step":"Auto-reverted after crash","error":"Local build {sha[:7]} exited on launch; restored last good {lkg_sha[:7]}.","ts":%s}}\\n' "$TS" > {STATUS_FILE}
       chmod 644 {STATUS_FILE} 2>/dev/null || true
@@ -496,14 +436,8 @@ def run_build_locked(sha, save_as_lkg=False, is_revert=False):
     global active_proc, last_built_sha
     t0 = time.time()
     short = sha[:7] if sha else "local"
-    set_status(sha=sha, state="assets", pct=74, step="Checking Tier 0 KWS assets...", error="", mode="build")
-    ar = subprocess.run(["bash", ME, "assets"], capture_output=True, text=True, timeout=300)
     if cancel_requested:
         set_status(sha=sha, state="idle", pct=0, step="Build cancelled", error="", mode="build")
-        return
-    if ar.returncode != 0:
-        err = (ar.stderr or ar.stdout or "prepare_assets failed")[-1200:]
-        set_status(sha=sha, state="failed", pct=100, step="KWS asset prep failed", error=err, mode="build")
         return
 
     set_status(sha=sha, state="building", pct=76, step="Gradle configure...", mode="build")
@@ -844,7 +778,7 @@ def handle_revert():
     diff_files = [l.strip() for l in git_out(["diff", "--name-only", "origin/main..HEAD"]).splitlines() if l.strip()]
     if diff_files and (not needs_apk_build(diff_files)) and (not build_lock.locked()):
         git(["reset", "-q", "--hard", "origin/main"])
-        git(["clean", "-q", "-fd", "-e", "local.properties", "-e", "app/libs/sherpa-onnx-2.0.3.aar", "-e", "app/src/main/assets/tier0_kws"])
+        git(["clean", "-q", "-fd", "-e", "local.properties"])
         target = git_out(["rev-parse", "HEAD"])
         gen = clear_hot_overrides(target)
         broadcast_hot_push(target, ["hot_theme.json"], gen)
@@ -865,7 +799,7 @@ def handle_revert():
             set_status(state="reverting", pct=40, step="Resetting to origin/main...", error="", mode="build")
             git(["fetch", "-q", "origin", "main"], timeout=30)
             git(["reset", "-q", "--hard", "origin/main"])
-            git(["clean", "-q", "-fd", "-e", "local.properties", "-e", "app/libs/sherpa-onnx-2.0.3.aar", "-e", "app/src/main/assets/tier0_kws"])
+            git(["clean", "-q", "-fd", "-e", "local.properties"])
             target = git_out(["rev-parse", "HEAD"])
             clear_hot_overrides(target)
             lkg_sha = read_text(LKG_SHA_FILE)
@@ -1028,8 +962,7 @@ PY_DAEMON
 case "${1:-daemon}" in
   daemon) daemon ;;
   setup)  setup; daemon ;;
-  assets) prepare_assets ;;
   once)   once ;;
   watch)  watch_loop ;;
-  *)      echo "Use: daemon | setup | assets | once | watch"; exit 1 ;;
+  *)      echo "Use: daemon | setup | once | watch"; exit 1 ;;
 esac

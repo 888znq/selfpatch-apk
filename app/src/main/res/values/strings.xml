@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">LLFHS</string>
-    <string name="a11y_desc">Lets LLFHS read the screen and perform taps, typing, scrolling and system actions that you ask for by voice or command.</string>
 </resources>
