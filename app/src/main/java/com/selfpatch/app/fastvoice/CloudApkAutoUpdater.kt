@@ -804,10 +804,26 @@ class AiPatchActivity : Activity() {
             setPadding(dp(6), dp(2), dp(6), dp(2))
             background = pillDrawable(0x7FE91E63, 0x7FFF80AB, 4)
             setOnClickListener { loadTokenFromFirebase(true) }
+            // Animation test: the GIT pill pulses (fades in and out) forever.
+            val pulseTarget = this
+            ObjectAnimator.ofFloat(pulseTarget, "alpha", 1f, 0.3f).apply {
+                duration = 900L
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                interpolator = LinearInterpolator()
+            }.start()
         }
         stageNoteView = TextView(this).apply {
             text = "Ready ✦ v${BuildConfig.VERSION_NAME} · ${BuildConfig.BUILD_COMMIT_SHA.take(7)}"
             setTextColor(Color.parseColor("#FF2DAA"))
+            // Animation test: the status text cycles between pink and cyan.
+            val noteRef = this
+            ValueAnimator.ofArgb(0xFFFF2DAA.toInt(), 0xFF00E5FF.toInt()).apply {
+                duration = 1200L
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                addUpdateListener { noteRef.setTextColor(it.animatedValue as Int) }
+            }.start()
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.MONOSPACE
             gravity = Gravity.END
@@ -940,6 +956,15 @@ class AiPatchActivity : Activity() {
             addView(bottomDock, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)))
         }
         setContentView(root)
+        // Animation test: the whole screen fades in and slides up every time the app launches.
+        root.alpha = 0f
+        root.translationY = dp(28).toFloat()
+        root.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(700L)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .start()
 
         CloudApkAutoUpdater.onStatus = { stage, pct, detail, isErr ->
             setPipelineState(stage, pct, detail, running = !isErr && pct < 100, done = !isErr && pct >= 100, error = isErr, errDetail = if (isErr) detail else null)
