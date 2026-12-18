@@ -67,9 +67,9 @@ class ArmedOrbView(context: Context) : View(context) {
 
     private val density = resources.displayMetrics.density
 
-    private val electricBlue = Color.parseColor("#00C853")
-    private val electricCyan = Color.parseColor("#39FF88")
-    private val electricCore = Color.parseColor("#EAFFF2")
+    private val electricBlue = Color.parseColor("#FF6D00")
+    private val electricCyan = Color.parseColor("#FFA033")
+    private val electricCore = Color.parseColor("#FFEAD2")
 
     // Milky Way backdrop + live space paints (zero per-frame allocations)
     private var milkyWayBitmap: Bitmap? = null
@@ -112,7 +112,7 @@ class ArmedOrbView(context: Context) : View(context) {
     private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val brainFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#0FA84E")
+        color = Color.parseColor("#C45500")
     }
     private val glowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -262,10 +262,10 @@ class ArmedOrbView(context: Context) : View(context) {
         haloPaint.shader = RadialGradient(
             cx, cy, scale * 1.6f,
             intArrayOf(
-                Color.argb(118, 57, 255, 136),
-                Color.argb(58, 0, 200, 83),
-                Color.argb(20, 20, 140, 80),
-                Color.argb(0, 2, 22, 10)
+                Color.argb(118, 255, 148, 48),
+                Color.argb(58, 255, 109, 0),
+                Color.argb(24, 128, 128, 134),
+                Color.argb(0, 18, 18, 20)
             ),
             floatArrayOf(0f, 0.34f, 0.68f, 1f),
             Shader.TileMode.CLAMP
@@ -274,9 +274,9 @@ class ArmedOrbView(context: Context) : View(context) {
         cosmicWashPaint.shader = RadialGradient(
             cx, cy, max(w, h) * 0.55f,
             intArrayOf(
-                Color.argb(90, 214, 70, 255),
-                Color.argb(38, 150, 40, 200),
-                Color.argb(0, 14, 2, 18)
+                Color.argb(90, 255, 125, 24),
+                Color.argb(38, 142, 118, 98),
+                Color.argb(0, 16, 16, 18)
             ),
             floatArrayOf(0f, 0.45f, 1f),
             Shader.TileMode.CLAMP
@@ -330,10 +330,10 @@ class ArmedOrbView(context: Context) : View(context) {
         p.shader = LinearGradient(
             0f, 0f, wf, hf,
             intArrayOf(
-                Color.rgb(14, 2, 18),
-                Color.rgb(32, 6, 38),
-                Color.rgb(22, 4, 28),
-                Color.rgb(9, 1, 12)
+                Color.rgb(16, 16, 18),
+                Color.rgb(34, 34, 38),
+                Color.rgb(24, 24, 27),
+                Color.rgb(10, 10, 12)
             ),
             floatArrayOf(0f, 0.38f, 0.68f, 1f),
             Shader.TileMode.CLAMP
@@ -377,9 +377,9 @@ class ArmedOrbView(context: Context) : View(context) {
             val a1 = (rr(26f, 52f) * coreProx).toInt().coerceIn(8, 70)
             val a2 = (a1 * 0.45f).toInt()
             when (i % 3) {
-                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 118, 24, 128), Color.argb(a2, 70, 14, 78))
-                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 150, 26, 104), Color.argb(a2, 86, 14, 62))
-                else -> drawNebulaPuff(x, y, rad, Color.argb(a1, 92, 30, 140), Color.argb(a2, 48, 14, 80))
+                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 98, 98, 104), Color.argb(a2, 58, 58, 62))
+                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 122, 110, 102), Color.argb(a2, 72, 66, 62))
+                else -> drawNebulaPuff(x, y, rad, Color.argb(a1, 80, 82, 88), Color.argb(a2, 44, 46, 50))
             }
         }
 
@@ -394,27 +394,27 @@ class ArmedOrbView(context: Context) : View(context) {
             val a1 = (rr(28f, 58f) * coreProx).toInt().coerceIn(10, 82)
             val a2 = (a1 * 0.42f).toInt()
             when (i % 4) {
-                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 222, 48, 170), Color.argb(a2, 132, 20, 100))
-                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 166, 66, 222), Color.argb(a2, 92, 28, 138))
-                2 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 190, 80, 232), Color.argb(a2, 100, 36, 134))
-                else -> drawNebulaPuff(x, y, rad, Color.argb(a1, 196, 118, 142), Color.argb(a2, 92, 46, 86))
+                0 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 218, 104, 24), Color.argb(a2, 128, 60, 16))
+                1 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 138, 138, 144), Color.argb(a2, 78, 78, 84))
+                2 -> drawNebulaPuff(x, y, rad, Color.argb(a1, 188, 92, 28), Color.argb(a2, 104, 52, 20))
+                else -> drawNebulaPuff(x, y, rad, Color.argb(a1, 158, 134, 116), Color.argb(a2, 84, 72, 64))
             }
         }
 
-        // 4. Luminous Milky Way core bulge & star clouds (warm gold, peach-rose, starlight cream)
+        // 4. Luminous Milky Way core bulge & star clouds (warm amber-orange & silver-grey)
         drawNebulaPuff(
             midX - ux * diag * 0.04f,
             midY - uy * diag * 0.04f,
             minDim * 0.50f,
-            Color.argb(88, 224, 168, 122),
-            Color.argb(42, 118, 72, 136)
+            Color.argb(88, 228, 132, 58),
+            Color.argb(42, 102, 102, 108)
         )
         drawNebulaPuff(
             midX + ux * diag * 0.03f,
             midY + uy * diag * 0.03f,
             minDim * 0.30f,
-            Color.argb(92, 255, 232, 188),
-            Color.argb(38, 196, 136, 110)
+            Color.argb(92, 255, 198, 138),
+            Color.argb(38, 168, 112, 72)
         )
         for (i in 0 until 20) {
             val t = rr(-0.44f, 0.44f)
@@ -426,9 +426,9 @@ class ArmedOrbView(context: Context) : View(context) {
             val a1 = (rr(34f, 70f) * coreProx).toInt().coerceIn(12, 85)
             val a2 = (a1 * 0.35f).toInt()
             if (i % 3 == 0) {
-                drawNebulaPuff(x, y, rad, Color.argb(a1, 255, 228, 182), Color.argb(a2, 168, 118, 108))
+                drawNebulaPuff(x, y, rad, Color.argb(a1, 255, 186, 114), Color.argb(a2, 164, 98, 48))
             } else {
-                drawNebulaPuff(x, y, rad, Color.argb(a1, 255, 170, 232), Color.argb(a2, 164, 64, 150))
+                drawNebulaPuff(x, y, rad, Color.argb(a1, 186, 186, 192), Color.argb(a2, 104, 104, 110))
             }
         }
 
@@ -441,18 +441,18 @@ class ArmedOrbView(context: Context) : View(context) {
             val rad = minDim * rr(0.065f, 0.145f)
             val a1 = rr(125f, 188f).toInt()
             val a2 = (a1 * 0.48f).toInt()
-            drawNebulaPuff(x, y, rad, Color.argb(a1, 2, 3, 12), Color.argb(a2, 4, 5, 18))
+            drawNebulaPuff(x, y, rad, Color.argb(a1, 6, 6, 7), Color.argb(a2, 10, 10, 12))
         }
 
         // 6. Dense background star dust (560 stars concentrated in the Milky Way river)
         p.shader = null
         val starPalette = intArrayOf(
             Color.rgb(255, 255, 255),
-            Color.rgb(206, 232, 255),
-            Color.rgb(156, 206, 255),
-            Color.rgb(255, 234, 194),
-            Color.rgb(255, 204, 152),
-            Color.rgb(226, 200, 255)
+            Color.rgb(212, 212, 218),
+            Color.rgb(168, 168, 174),
+            Color.rgb(255, 224, 186),
+            Color.rgb(255, 178, 102),
+            Color.rgb(196, 192, 188)
         )
         for (i in 0 until 560) {
             val inBand = i < 420
@@ -493,7 +493,7 @@ class ArmedOrbView(context: Context) : View(context) {
         // 7. Subtle cosmic vignette to frame the Milky Way depth
         p.shader = RadialGradient(
             wf * 0.5f, hf * 0.5f, diag * 0.62f,
-            intArrayOf(Color.argb(0, 0, 0, 0), Color.argb(40, 1, 2, 10), Color.argb(135, 1, 2, 9)),
+            intArrayOf(Color.argb(0, 0, 0, 0), Color.argb(40, 5, 5, 6), Color.argb(135, 3, 3, 4)),
             floatArrayOf(0.45f, 0.80f, 1f),
             Shader.TileMode.CLAMP
         )
@@ -507,11 +507,11 @@ class ArmedOrbView(context: Context) : View(context) {
         val hf = h.toFloat()
         val palette = intArrayOf(
             Color.rgb(255, 255, 255),
-            Color.rgb(184, 232, 255),
-            Color.rgb(138, 210, 255),
-            Color.rgb(255, 236, 198),
-            Color.rgb(220, 196, 255),
-            Color.rgb(112, 242, 255)
+            Color.rgb(214, 214, 220),
+            Color.rgb(172, 172, 178),
+            Color.rgb(255, 226, 188),
+            Color.rgb(255, 168, 84),
+            Color.rgb(200, 196, 192)
         )
         for (i in 0 until LIVE_STAR_COUNT) {
             starX[i] = nextFloat() * wf
@@ -526,10 +526,10 @@ class ArmedOrbView(context: Context) : View(context) {
         }
 
         val dustPalette = intArrayOf(
-            Color.rgb(92, 224, 255),
-            Color.rgb(174, 152, 255),
-            Color.rgb(255, 222, 178),
-            Color.rgb(132, 248, 255)
+            Color.rgb(255, 146, 52),
+            Color.rgb(168, 168, 174),
+            Color.rgb(255, 212, 164),
+            Color.rgb(206, 206, 212)
         )
         for (i in 0 until DUST_COUNT) {
             dustX[i] = nextFloat() * wf
@@ -682,7 +682,7 @@ class ArmedOrbView(context: Context) : View(context) {
             bgDestRect.set(-extraW + driftX, -extraH + driftY, wf + extraW + driftX, hf + extraH + driftY)
             canvas.drawBitmap(bmp, null, bgDestRect, bgBitmapPaint)
         } else {
-            canvas.drawColor(Color.rgb(2, 3, 14))
+            canvas.drawColor(Color.rgb(12, 12, 14))
         }
 
         // Subtle electric cosmic illumination wash when lightning or burst fires
@@ -734,14 +734,14 @@ class ArmedOrbView(context: Context) : View(context) {
             val ny = m.vy / spd
             val tail = m.length * (0.45f + 0.55f * env)
 
-            // Outer soft cyan trail
+            // Outer soft orange trail
             meteorPaint.strokeWidth = 2.4f * density
-            meteorPaint.color = Color.argb((env * 75f).toInt().coerceIn(0, 255), 110, 224, 255)
+            meteorPaint.color = Color.argb((env * 75f).toInt().coerceIn(0, 255), 255, 148, 56)
             canvas.drawLine(hx, hy, hx - nx * tail, hy - ny * tail, meteorPaint)
 
             // Bright inner trail + white-hot head
             meteorPaint.strokeWidth = 1.15f * density
-            meteorPaint.color = Color.argb((env * 235f).toInt().coerceIn(0, 255), 245, 252, 255)
+            meteorPaint.color = Color.argb((env * 235f).toInt().coerceIn(0, 255), 255, 244, 232)
             canvas.drawLine(hx, hy, hx - nx * tail * 0.52f, hy - ny * tail * 0.52f, meteorPaint)
         }
 

@@ -32,21 +32,21 @@ class VoiceOrbView(context: Context) : View(context) {
         private val ERR_IN = Color.parseColor("#FF9EB0")
         private val ERR_DEEP = Color.parseColor("#6B0F23")
 
-        // Gemini Learning Mode: Electric Cyan + Violet
-        private val LIVE_PRI = Color.parseColor("#00F5D4")
-        private val LIVE_IN = Color.parseColor("#B8FFF6")
-        private val LIVE_DEEP = Color.parseColor("#003A52")
-        private val LIVE_ACCENT = Color.parseColor("#B16CFF")
+        // Gemini Learning Mode: Orange + Cool Grey
+        private val LIVE_PRI = Color.parseColor("#FF7A00")
+        private val LIVE_IN = Color.parseColor("#FFD6AD")
+        private val LIVE_DEEP = Color.parseColor("#4A4A4F")
+        private val LIVE_ACCENT = Color.parseColor("#A6A6AE")
 
-        // Fastest O(1) Mode: Blazing Neon Green + Gold
-        private val FAST_PRI = Color.parseColor("#00FF85")
-        private val FAST_IN = Color.parseColor("#C6FFE3")
-        private val FAST_DEEP = Color.parseColor("#004D28")
-        private val FAST_ACCENT = Color.parseColor("#FFD166")
+        // Fastest O(1) Mode: Bright Amber-Orange + Silver Grey
+        private val FAST_PRI = Color.parseColor("#FF9500")
+        private val FAST_IN = Color.parseColor("#FFE4C2")
+        private val FAST_DEEP = Color.parseColor("#5C3110")
+        private val FAST_ACCENT = Color.parseColor("#D0D0D6")
 
-        private val IDLE_PRI = Color.parseColor("#3B475C")
-        private val IDLE_IN = Color.parseColor("#5A6880")
-        private val IDLE_DEEP = Color.parseColor("#181F2C")
+        private val IDLE_PRI = Color.parseColor("#6B6B72")
+        private val IDLE_IN = Color.parseColor("#9A9AA2")
+        private val IDLE_DEEP = Color.parseColor("#232326")
 
         private val HALO_STOPS = floatArrayOf(0.25f, 1f)
         private val CORE_STOPS = floatArrayOf(0f, 0.52f, 1f)
@@ -124,7 +124,7 @@ class VoiceOrbView(context: Context) : View(context) {
         isClickable = true
         isFocusable = true
         contentDescription = "Voice Assistant Orb"
-        setBackgroundColor(Color.parseColor("#000432"))
+        setBackgroundColor(Color.parseColor("#141416"))
     }
 
     fun setOrbState(isListening: Boolean, isError: Boolean, isFastestMode: Boolean = fastestMode) {

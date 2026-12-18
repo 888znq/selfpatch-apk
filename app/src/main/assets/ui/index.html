@@ -3893,7 +3893,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background: #0b0d12;
+    background: #141416;
     padding-top: env(safe-area-inset-top, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     box-sizing: border-box;
@@ -3907,14 +3907,14 @@
     width: min(56vw, 56vh, 260px);
     aspect-ratio: 1 / 1;
     border-radius: 50%;
-    background: radial-gradient(circle at 35% 30%, #cfe0ff 0%, #528bff 34%, #1d2f7a 70%, #0b0d12 100%);
-    box-shadow: 0 0 60px 12px rgba(82, 139, 255, 0.45), inset 0 0 40px rgba(255, 255, 255, 0.15);
+    background: radial-gradient(circle at 35% 30%, #ffd8b0 0%, #ff7a00 38%, #525258 72%, #18181b 100%);
+    box-shadow: 0 0 60px 12px rgba(255, 122, 0, 0.45), inset 0 0 40px rgba(255, 255, 255, 0.15);
     animation: hoBreath 3.2s ease-in-out infinite;
     will-change: transform;
   }
   #homeOrb.on .ho-orb {
     animation-duration: 1s;
-    box-shadow: 0 0 80px 20px rgba(82, 139, 255, 0.7), inset 0 0 40px rgba(255, 255, 255, 0.25);
+    box-shadow: 0 0 80px 20px rgba(255, 122, 0, 0.7), inset 0 0 40px rgba(255, 255, 255, 0.25);
   }
   #homeOrb.pulse .ho-orb { animation: hoPulse 0.35s ease-out 1, hoBreath 3.2s ease-in-out 0.35s infinite; }
   @keyframes hoBreath { 0%, 100% { transform: scale(0.94); } 50% { transform: scale(1.06); } }
@@ -3941,8 +3941,8 @@
     width: 14px;
     height: 14px;
     border-radius: 50%;
-    background: radial-gradient(circle at 35% 30%, #cfe0ff, #528bff 60%, #1d2f7a);
-    box-shadow: 0 0 8px rgba(82, 139, 255, 0.7);
+    background: radial-gradient(circle at 35% 30%, #ffd8b0, #ff7a00 60%, #4a4a50);
+    box-shadow: 0 0 8px rgba(255, 122, 0, 0.7);
     opacity: 0.55;
   }
   #homeOrbDot:active::after { opacity: 1; }
